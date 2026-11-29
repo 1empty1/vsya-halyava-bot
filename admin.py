@@ -89,6 +89,7 @@ class Admin:
         await self.show(owner, '🛠 Управление сканером\n\nИсточники, состояние и последние операции.\nВыбери раздел ниже.', [
             [b('✈️ Telegram', 'list:tg:0'), b('🟣 Twitch', 'list:tw:0')],
             [b('📊 Состояние', 'status'), b('🕘 Операции', 'jobs')],
+            [b('👥 Пользователи', 'users:0')],
             [b('🎁 Мои подписки', 'subscriptions')]], message_id)
 
     async def listing(self, owner, kind, page, message_id=None):
@@ -109,6 +110,37 @@ class Admin:
         buttons.extend([nav,[b('⌂ Главное меню','home')]])
         await self.show(owner,f"{'✈️ Telegram' if kind=='tg' else '🟣 Twitch'} · {len(rows)} источников\nСтраница {page+1} / {pages}\n\nНажми на канал, чтобы убрать его из сканирования.",buttons,message_id)
 
+    async def users_page(self, owner, page, mid=None):
+        b=self.button
+        total=self.db.execute('SELECT count(*) FROM users').fetchone()[0]
+        banned=self.db.execute('SELECT count(*) FROM users WHERE banned=1').fetchone()[0]
+        pages=max(1,(total+9)//10);page=max(0,min(page,pages-1))
+        rows=self.db.execute('SELECT * FROM users ORDER BY id LIMIT 10 OFFSET ?', (page*10,)).fetchall()
+        buttons=[]
+        for row in rows:
+            label=('@'+row['username']) if row['username'] else (row['display_name'] or str(row['id']))
+            buttons.append([b(('🚫 ' if row['banned'] else '👤 ')+label[:40],f"user:{row['id']}:{page}")])
+        nav=[]
+        if page:nav.append(b('← Назад',f'users:{page-1}'))
+        nav.append(b(f'{page+1} / {pages}',f'users:{page}'))
+        if page+1<pages:nav.append(b('Вперёд →',f'users:{page+1}'))
+        buttons.extend([nav,[b('⌂ Главное меню','home')]])
+        await self.show(owner,f'👥 Пользователи бота: {total} · Забанены: {banned}\nСтраница {page+1} / {pages}\n\nВыбери пользователя. Имена старых пользователей появятся после их следующего обращения к боту.',buttons,mid)
+
+    async def user_card(self, owner, uid, page, mid=None):
+        from bot import CATEGORIES
+        b=self.button;row=self.db.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+        if row is None:return await self.users_page(owner,page,mid)
+        chosen=self.bot.store.preferences(uid)
+        names=', '.join(v for k,v in CATEGORIES.items() if k in chosen) or 'нет'
+        text=f"👤 {row['display_name'] or 'Имя пока неизвестно'}\nID: {uid}\n"+('@'+row['username']+'\n' if row['username'] else '')+f"Статус: {'🚫 Забанен' if row['banned'] else 'Доступ разрешён'}\nПодписки: {names}"
+        buttons=[]
+        if uid not in self.owners:
+            buttons.append([b('✅ Разбанить' if row['banned'] else '🚫 Забанить',f"{'unban' if row['banned'] else 'ban'}:{uid}:{page}")])
+        else:text+='\n🛡 Администратор — бан недоступен.'
+        buttons.append([b('← Пользователи',f'users:{page}'),b('⌂ Меню','home')])
+        await self.show(owner,text,buttons,mid)
+
     async def callback(self, cb):
         data=cb.get('data','')
         if not data.startswith('adm:'):return False
@@ -120,6 +152,16 @@ class Admin:
         except APIError:pass
         if not allowed:return True
         mid=message.get('message_id');parts=data.split(':');action=parts[1];b=self.button
+        if action=='banconfirm':
+            state=self.ui_state(owner)
+            if state.get('mode')!='ban' or state.get('token')!=parts[-1] or state.get('uid') in self.owners:
+                await self.show(owner,'Подтверждение устарело.',[[b('👥 Пользователи','users:0')]],mid)
+                return True
+            uid=state['uid'];page=state['page']
+            self.bot.store.set_banned(uid,state['banned'])
+            self.set_ui(owner,{})
+            await self.user_card(owner,uid,page,mid)
+            return True
         if action=='confirm':
             state=self.ui_state(owner)
             if state.get('mode')!='delete' or state.get('token')!=parts[-1]:
@@ -135,6 +177,18 @@ class Admin:
             return True
         self.set_ui(owner,{})
         if action=='home':await self.home(owner,mid)
+        elif action=='users' and len(parts)==3 and parts[2].isdigit():
+            await self.users_page(owner,int(parts[2]),mid)
+        elif action in ('user','ban','unban') and len(parts)==4 and parts[2].isdigit() and parts[3].isdigit():
+            uid=int(parts[2]);page=int(parts[3])
+            if action=='user' or uid in self.owners:
+                await self.user_card(owner,uid,page,mid)
+            elif self.db.execute('SELECT 1 FROM users WHERE id=?',(uid,)).fetchone():
+                token=secrets.token_hex(6)
+                self.set_ui(owner,{'mode':'ban','token':token,'uid':uid,'page':page,'banned':action=='ban'})
+                text=(f'Забанить пользователя {uid}?\nЛичная рассылка будет отключена, ожидающие отправки отменены.' if action=='ban' else f'Разбанить пользователя {uid}?\nПосле разбана он сам сможет выбрать подписки заново.')
+                await self.show(owner,text,[[b('Подтвердить','banconfirm:'+token)],[b('Отмена',f'user:{uid}:{page}')]],mid)
+            else:await self.users_page(owner,page,mid)
         elif action=='subscriptions':await self.bot.menu(owner,mid)
         elif action=='list' and len(parts)==4 and parts[2] in ('tg','tw') and parts[3].isdigit():
             await self.listing(owner,parts[2],int(parts[3]),mid)

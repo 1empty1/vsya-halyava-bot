@@ -51,6 +51,31 @@ class Store:
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
         ''')
 
+        columns = {r[1] for r in self.db.execute('PRAGMA table_info(users)')}
+        for name, definition in [('banned','INTEGER NOT NULL DEFAULT 0'),('username',"TEXT NOT NULL DEFAULT ''"),('display_name',"TEXT NOT NULL DEFAULT ''")]:
+            if name not in columns:
+                self.db.execute(f'ALTER TABLE users ADD COLUMN {name} {definition}')
+        self.db.commit()
+
+    def remember_user(self, user):
+        self.ensure_user(user['id'])
+        name = ' '.join(str(user.get(k) or '') for k in ('first_name','last_name')).strip()
+        with self.db:
+            self.db.execute('UPDATE users SET username=?,display_name=? WHERE id=?', (user.get('username') or '',name,user['id']))
+
+    def is_banned(self, user_id):
+        row = self.db.execute('SELECT banned FROM users WHERE id=?', (user_id,)).fetchone()
+        return bool(row and row[0])
+
+    def set_banned(self, user_id, banned):
+        self.ensure_user(user_id)
+        with self.db:
+            self.db.execute('UPDATE users SET banned=? WHERE id=?', (int(banned),user_id))
+            if banned:
+                self.db.execute('UPDATE users SET active=0 WHERE id=?',(user_id,))
+                self.db.execute('DELETE FROM preferences WHERE user_id=?',(user_id,))
+                self.db.execute("UPDATE deliveries SET state='cancelled' WHERE user_id=? AND state='pending'",(user_id,))
+
     def ensure_user(self, user_id):
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO users(id) VALUES(?)', (user_id,))
@@ -59,7 +84,7 @@ class Store:
         return {r[0] for r in self.db.execute('SELECT category FROM preferences WHERE user_id=?', (user_id,))}
 
     def toggle(self, user_id, category):
-        if category not in CATEGORIES:
+        if self.is_banned(user_id) or category not in CATEGORIES:
             return
         self.ensure_user(user_id)
         with self.db:
@@ -70,6 +95,8 @@ class Store:
                 self.db.execute('INSERT INTO preferences VALUES(?,?)', (user_id, category))
 
     def all_on(self, user_id):
+        if self.is_banned(user_id):
+            return
         self.ensure_user(user_id)
         with self.db:
             self.db.execute('UPDATE users SET active=1 WHERE id=?', (user_id,))
@@ -88,7 +115,7 @@ class Store:
             new = self.db.execute('INSERT OR IGNORE INTO posts VALUES(?,?)', (chat_id, message_id)).rowcount
             if not new:
                 return
-            users = self.db.execute('SELECT id FROM users WHERE active=1').fetchall()
+            users = self.db.execute('SELECT id FROM users WHERE active=1 AND banned=0').fetchall()
             for user in users:
                 if self.preferences(user['id']) & categories:
                     self.db.execute('INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories) VALUES(?,?,?,?)',
@@ -98,7 +125,7 @@ class Store:
         return self.db.execute("SELECT * FROM deliveries WHERE state='pending' AND due<=? ORDER BY id LIMIT 50", (time.time(),)).fetchall()
 
     def still_wanted(self, row):
-        return bool(self.preferences(row['user_id']) & set(json.loads(row['categories'])))
+        return not self.is_banned(row['user_id']) and bool(self.preferences(row['user_id']) & set(json.loads(row['categories'])))
 
     def finish(self, row_id, state):
         with self.db:
@@ -148,6 +175,9 @@ class Bot:
 
     async def menu(self, user_id, message_id=None):
         self.store.ensure_user(user_id)
+        if self.store.is_banned(user_id):
+            await self.api('sendMessage',chat_id=user_id,text='Доступ к рассылке ограничен администратором.')
+            return
         chosen = self.store.preferences(user_id)
         text = ('🎁 Вся халява\n\nВыбери категории для личной рассылки кнопками ниже.\n'
                 'В общем канале по-прежнему публикуется всё.\n\n'
@@ -176,6 +206,10 @@ class Bot:
             message = cb.get('message', {})
             if message.get('chat', {}).get('id') != user_id or message.get('chat', {}).get('type') != 'private':
                 return
+            self.store.remember_user(cb['from'])
+            if self.store.is_banned(user_id):
+                await self.api('answerCallbackQuery', callback_query_id=cb['id'], text='Доступ к рассылке ограничен администратором.', show_alert=True)
+                return
             # Persist the callback ID alongside preference changes to make replays safe.
             if self.store.get('callback', '') != cb['id']:
                 action = cb.get('data', '')
@@ -198,6 +232,12 @@ class Bot:
         chat = message['chat']
         text = message.get('text') or message.get('caption') or ''
         if chat['type'] == 'private':
+            sender = message.get('from', {})
+            if sender.get('id') == chat['id']:
+                self.store.remember_user(sender)
+            if self.store.is_banned(chat['id']):
+                await self.api('sendMessage',chat_id=chat['id'],text='Доступ к рассылке ограничен администратором.')
+                return
             if self.admin and await self.admin.handle(message):
                 return
             cmd = text.split(maxsplit=1)[0].split('@')[0] if text else ''
