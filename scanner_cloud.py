@@ -1554,7 +1554,12 @@ async def start_scanners(msg_queue, runtime=None):
         return bool(keys.intersection(telegram_channel_keys(getattr(entity, 'username', ''))) or
                     keys.intersection(telegram_channel_keys('-100' + str(entity.id))))
 
-    tasks = [asyncio.create_task(photo_promos.recover(ocr_source_enabled)), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
+    async def recover_photos_when_online():
+        while msg_queue.status.get('telegram') != 'online':
+            await asyncio.sleep(1)
+        await photo_promos.recover(ocr_source_enabled)
+
+    tasks = [asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
     try:
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:
