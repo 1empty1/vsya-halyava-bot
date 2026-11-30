@@ -1547,7 +1547,14 @@ async def start_scanners(msg_queue, runtime=None):
             raise
         except Exception as exc:
             msg_queue.put(f'[ОШИБКА {name}] {type(exc).__name__}: {exc}\n')
-    tasks = [asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
+    def ocr_source_enabled(entity):
+        keys = set()
+        for source in get_channels('TELEGRAM'):
+            keys.update(telegram_channel_keys(source))
+        return bool(keys.intersection(telegram_channel_keys(getattr(entity, 'username', ''))) or
+                    keys.intersection(telegram_channel_keys('-100' + str(entity.id))))
+
+    tasks = [asyncio.create_task(photo_promos.recover(ocr_source_enabled)), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
     try:
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:

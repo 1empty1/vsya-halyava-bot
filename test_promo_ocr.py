@@ -45,3 +45,15 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   self.assertTrue(service.enqueue(m,101,'MagicProverka','Source'))
   self.assertTrue(service.enqueue(m,102,'bandurka34','Source'))
   self.assertEqual(service.queue.qsize(),2)
+
+ async def test_restart_recovers_recent_allowed_sources_only(self):
+  import time
+  from datetime import datetime, timezone
+  recent=SimpleNamespace(id=4,date=datetime.now(timezone.utc),photo=SimpleNamespace(id=14),rich_message=None)
+  old=SimpleNamespace(id=2,date=datetime.fromtimestamp(time.time()-7201,timezone.utc),photo=SimpleNamespace(id=12),rich_message=None)
+  client=SimpleNamespace(get_entity=AsyncMock(side_effect=lambda name:SimpleNamespace(id=5,username=name,title=name)),get_messages=AsyncMock(return_value=[recent,old]))
+  service=PhotoPromos(client,0,set(),lambda *x:None,{})
+  await service.recover(lambda entity:entity.username=='magicproverka')
+  self.assertEqual(service.queue.qsize(),1)
+  self.assertEqual((await service.queue.get())[0][1],4)
+  client.get_messages.assert_awaited_once()

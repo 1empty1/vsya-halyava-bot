@@ -58,6 +58,22 @@ class PhotoPromos:
         self.status['ocr_pending']=self.queue.qsize()
         return True
 
+    async def recover(self, configured):
+        """Recover recent photos after restart; normal code dedup still applies."""
+        for username in sorted(OCR_CHANNELS):
+            try:
+                entity = await self.client.get_entity(username)
+                if not configured(entity):
+                    continue
+                messages = await self.client.get_messages(entity, limit=10)
+                for message in reversed(messages):
+                    if time.time() - message.date.timestamp() <= 7200:
+                        self.enqueue(message, entity.id, username, getattr(entity, 'title', username))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning('Photo OCR recovery channel=%s reason=%s', username, type(exc).__name__)
+
     async def recognize(self, photo):
         with tempfile.TemporaryDirectory(prefix='halyava-ocr-') as directory:
             path=Path(directory)/'photo.jpg'
@@ -71,6 +87,7 @@ class PhotoPromos:
                 output,_=await asyncio.wait_for(process.communicate(),90)
                 if process.returncode:raise RuntimeError('OCR subprocess failed')
                 result=json.loads(output)
+                log.info('Photo OCR child peak_rss_mb=%s', result.get('peak_rss_mb', 'unknown'))
                 return [r['code'] for r in result['codes']]
             finally:
                 if process.returncode is None:
@@ -165,6 +182,18 @@ def recognize_image(engine,pixels):
     return list({c['code']:c for c in candidates}.values())
 
 
+def make_engine():
+    from rapidocr_onnxruntime import RapidOCR
+    from rapidocr_onnxruntime.ch_ppocr_det.utils import DetPreProcess
+    engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1,
+                      rec_batch_num=1, cls_batch_num=1, use_cls=False)
+    # RapidOCR 1.4.4's default expands the SHORT edge to 736px. On wide
+    # banners this blows up the detector tensor. Bound the LONG edge instead.
+    detector = engine.text_det
+    detector.get_preprocess = lambda _: DetPreProcess(736, 'max', detector.mean, detector.std)
+    return engine
+
+
 def main():
     # Only the child imports the OCR models and image libraries.
     from PIL import Image
@@ -175,7 +204,7 @@ def main():
         picture=picture.convert('RGB')
         picture.thumbnail((1600,1600))
         pixels=np.array(picture)[:,:,::-1].copy()
-    engine=RapidOCR(intra_op_num_threads=1,inter_op_num_threads=1)
+    engine=make_engine()
     result={'codes':recognize_image(engine,pixels)}
     if sys.platform!='win32':
         import resource
