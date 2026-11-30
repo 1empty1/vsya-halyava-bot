@@ -17,8 +17,8 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
  async def test_queue_only_target_photo_and_dedup(self):
   service=PhotoPromos(None,0,set(),lambda *x:None,{})
   p=SimpleNamespace(id=7);m=SimpleNamespace(id=1,photo=p,rich_message=None)
-  self.assertTrue(service.enqueue(m,100,'source','Source'))
-  self.assertFalse(service.enqueue(m,100,'source','Source'))
+  self.assertTrue(service.enqueue(m,100,'bandurka34','Source'))
+  self.assertFalse(service.enqueue(m,100,'bandurka34','Source'))
   self.assertEqual(service.queue.qsize(),1)
  async def test_failed_send_does_not_mark_seen(self):
   seen=set();client=SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError('network')))
@@ -35,3 +35,13 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(seen,{'MD-AAAA-BBBB-CCCC'});self.assertEqual(len(saved),1)
   await service.publish(['MD-AAAA-BBBB-CCCC'],5,'source','Source')
   self.assertEqual(client.send_message.await_count,1)
+
+ async def test_only_allowlisted_channels_enter_ocr_queue(self):
+  service=PhotoPromos(None,0,set(),lambda *x:None,{})
+  m=SimpleNamespace(id=1,photo=SimpleNamespace(id=7),rich_message=None)
+  self.assertFalse(service.enqueue(m,100,'another_channel','bandurka34'))
+  self.assertFalse(service.enqueue(m,100,None,'magicproverka'))
+  self.assertEqual(service.queue.qsize(),0)
+  self.assertTrue(service.enqueue(m,101,'MagicProverka','Source'))
+  self.assertTrue(service.enqueue(m,102,'bandurka34','Source'))
+  self.assertEqual(service.queue.qsize(),2)

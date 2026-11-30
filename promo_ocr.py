@@ -11,6 +11,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 log = logging.getLogger('promo-ocr')
+OCR_CHANNELS = frozenset({'bandurka34', 'magicproverka'})
 CODE = re.compile(r'(?<![A-Z0-9])MD-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}(?![A-Z0-9])')
 
 def extract_codes(rows):
@@ -41,6 +42,8 @@ class PhotoPromos:
         self.status['ocr']='ready'
 
     def enqueue(self, message, chat_id, username, title):
+        if (username or '').lower() not in OCR_CHANNELS:
+            return False
         photos=photos_for_message(message)
         if not photos:return False
         key=(chat_id,message.id,tuple(getattr(p,'id',None) for p in photos))
