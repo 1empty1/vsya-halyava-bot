@@ -246,6 +246,7 @@ class Admin:
             reply = (f"📊 Telegram: {s.get('telegram', 'не запущен')}\n"
                      f"Twitch: {twitch_state} — {s.get('twitch_channels', 0)}/{s.get('twitch_total', 0)} чатов\n"
                      f"VK: {s.get('vk', 'не запущен')}\n"
+                     f"📷 Фото: { {'ready':'готово', 'processing':'распознаю'}.get(s.get('ocr'), 'нет данных') } · в очереди {s.get('ocr_pending',0)} · отправлено кодов {s.get('ocr_codes_sent',0)}\n"
                      f"Снимок сканера: {str(age) + ' сек. назад' if age is not None else 'нет данных'}\n"
                      f"Сохранение бота: {'OK' if self.app.get('checkpoint_healthy') else 'нет подтверждения'}\n"
                      f"Очередь личной рассылки: {pending}\n/status не доказывает доставку каждого поста.")

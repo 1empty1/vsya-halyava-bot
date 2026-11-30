@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     numInstances: 1
-    buildCommand: pip install -r requirements.txt
+    buildCommand: python build.py
     startCommand: python web.py
     healthCheckPath: /healthz
     envVars:

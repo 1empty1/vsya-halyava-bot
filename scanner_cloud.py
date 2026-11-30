@@ -1260,6 +1260,8 @@ async def start_scanners(msg_queue, runtime=None):
     twitch_bot.tg_client = tg_client
     comments_client = tg_client
     chat_resolver = ChatResolver()
+    from promo_ocr import PhotoPromos
+    photo_promos = PhotoPromos(tg_client, TG_FORWARD_GROUP, SEEN_PROMOS, save_promo, msg_queue.status)
 
     @tg_client.on(events.NewMessage(incoming=True, outgoing=True))
     async def tg_handler(event):
@@ -1329,6 +1331,7 @@ async def start_scanners(msg_queue, runtime=None):
                         msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ ЧАТА]: {e}\n')
             return
         if is_target:
+            photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title)
             timing_log.info('RECEIVE chat=%s post=%s kind=%s age=%s lookup=%.3fs', event.chat_id, event.message.id, 'edit' if getattr(event.message, 'edit_date', None) else 'new', round(age, 3) if age is not None else 'unknown', time.monotonic() - received_at)
             text = telegram_message_text(event.message)
             post_id = event.message.id
@@ -1544,7 +1547,7 @@ async def start_scanners(msg_queue, runtime=None):
             raise
         except Exception as exc:
             msg_queue.put(f'[ОШИБКА {name}] {type(exc).__name__}: {exc}\n')
-    tasks = [asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
+    tasks = [asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
     try:
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:

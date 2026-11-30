@@ -1,0 +1,37 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from promo_ocr import extract_codes, photos_for_message, PhotoPromos
+
+class OCRTests(unittest.IsolatedAsyncioTestCase):
+ def test_strict_codes_and_no_guessed_characters(self):
+  rows=[([], 'MD-BUYS-DRQ8-JCEI', .98),([], 'MD-WM22-I3SU-IZDY', .97),([], 'MD-LOX8-T1TH-XRQ1', .99),([], 'MD-J89O-0K0H-1I1M', .95),([], 'MD-AAAA-BBBB-CCCC', .2),([], 'MD-AAAA-BBBB-CCCCD', .99)]
+  self.assertEqual([x['code'] for x in extract_codes(rows)],['MD-BUYS-DRQ8-JCEI','MD-WM22-I3SU-IZDY','MD-LOX8-T1TH-XRQ1','MD-J89O-0K0H-1I1M'])
+ def test_normalize_spacing_only(self):
+  self.assertEqual(extract_codes([([], 'MD – ABCD - EFGH - IJKL', .99)])[0]['code'],'MD-ABCD-EFGH-IJKL')
+ def test_rich_photos(self):
+  p=SimpleNamespace(id=7)
+  m=SimpleNamespace(photo=None,rich_message=SimpleNamespace(photos=[p]))
+  self.assertEqual(photos_for_message(m),[p])
+ async def test_queue_only_target_photo_and_dedup(self):
+  service=PhotoPromos(None,0,set(),lambda *x:None,{})
+  p=SimpleNamespace(id=7);m=SimpleNamespace(id=1,photo=p,rich_message=None)
+  self.assertTrue(service.enqueue(m,100,'source','Source'))
+  self.assertFalse(service.enqueue(m,100,'source','Source'))
+  self.assertEqual(service.queue.qsize(),1)
+ async def test_failed_send_does_not_mark_seen(self):
+  seen=set();client=SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError('network')))
+  service=PhotoPromos(client,100,seen,lambda *x:None,{})
+  with self.assertRaises(RuntimeError):await service.publish(['MD-AAAA-BBBB-CCCC'],5,'source','Source')
+  self.assertEqual(seen,set())
+ async def test_success_marks_seen_and_routes_magicdrop(self):
+  from bot import classify,is_scanner_post
+  seen=set();client=SimpleNamespace(send_message=AsyncMock())
+  saved=[];service=PhotoPromos(client,100,seen,lambda *x:saved.append(x),{})
+  await service.publish(['MD-AAAA-BBBB-CCCC'],5,'source','Source')
+  text=client.send_message.call_args.args[1]
+  self.assertTrue(is_scanner_post(text));self.assertEqual(classify(text),{'magicdrop'})
+  self.assertEqual(seen,{'MD-AAAA-BBBB-CCCC'});self.assertEqual(len(saved),1)
+  await service.publish(['MD-AAAA-BBBB-CCCC'],5,'source','Source')
+  self.assertEqual(client.send_message.await_count,1)
