@@ -120,6 +120,51 @@ class PhotoPromos:
                 self.status['ocr_pending']=self.queue.qsize()
                 self.status['ocr']='ready'
 
+def refine_ones(crop, code):
+    """Conservative 1 -> I correction for clear, separated white banner lettering.
+
+    Require all 14 alphanumeric glyphs and agreement at three thresholds.
+    No substitutions for other fonts, touching glyphs, O/0 or missing components.
+    """
+    import cv2
+    gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
+    positions=[i for i,c in enumerate(code) if c!='-']
+    if len(positions)!=14 or crop.shape[0]<20:return code
+    votes=[]
+    for threshold in (160,180,200):
+        _,mask=cv2.threshold(gray,threshold,255,cv2.THRESH_BINARY)
+        _,_,stats,_=cv2.connectedComponentsWithStats(mask)
+        glyphs=sorted((x,y,w,h,area) for x,y,w,h,area in stats[1:] if h>=crop.shape[0]*.55 and w>=2)
+        if len(glyphs)!=14:return code
+        heights=[g[3] for g in glyphs]
+        if min(heights)/max(heights)<.8:return code
+        corrected=set()
+        for index,(x,y,w,h,area) in enumerate(glyphs):
+            if code[positions[index]]!='1':continue
+            if .10<=w/h<=.32 and area/(w*h)>=.90:
+                corrected.add(positions[index])
+        votes.append(corrected)
+    agreed=set.intersection(*votes)
+    return ''.join('I' if i in agreed else c for i,c in enumerate(code))
+
+
+def recognize_image(engine,pixels):
+    rows,_=engine(pixels)
+    candidates=[]
+    for box,text,score in rows or []:
+        codes=extract_codes([(box,text,score)])
+        if not codes:continue
+        # Geometry is only safe when the detected line contains exactly one code.
+        compact=re.sub(r'\s+', '', str(text).upper()).translate(str.maketrans({'–':'-','—':'-','−':'-'}))
+        code=codes[0]['code']
+        if len(codes)==1 and compact==code and '1' in code:
+            xs=[v[0] for v in box];ys=[v[1] for v in box]
+            crop=pixels[max(0,int(min(ys))-3):min(pixels.shape[0],int(max(ys))+4),max(0,int(min(xs))-3):min(pixels.shape[1],int(max(xs))+4)]
+            if crop.size:codes[0]['code']=refine_ones(crop,code)
+        candidates.extend(codes)
+    return list({c['code']:c for c in candidates}.values())
+
+
 def main():
     # Only the child imports the OCR models and image libraries.
     from PIL import Image
@@ -131,8 +176,7 @@ def main():
         picture.thumbnail((1600,1600))
         pixels=np.array(picture)[:,:,::-1].copy()
     engine=RapidOCR(intra_op_num_threads=1,inter_op_num_threads=1)
-    rows,_=engine(pixels)
-    result={'codes':extract_codes(rows)}
+    result={'codes':recognize_image(engine,pixels)}
     if sys.platform!='win32':
         import resource
         result['peak_rss_mb']=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1)
