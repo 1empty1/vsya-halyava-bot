@@ -66,7 +66,9 @@ class SnapshotDatabase:
         try:
             with connection, connection.cursor() as cursor:
                 cursor.execute("CREATE TABLE IF NOT EXISTS halyava_state (name TEXT PRIMARY KEY, payload BYTEA NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())")
-                cursor.execute("ALTER TABLE halyava_state ENABLE ROW LEVEL SECURITY")
+                cursor.execute("SELECT relrowsecurity FROM pg_class WHERE oid = 'halyava_state'::regclass")
+                if not cursor.fetchone()[0]:
+                    cursor.execute("ALTER TABLE halyava_state ENABLE ROW LEVEL SECURITY")
         finally:
             connection.close()
 
