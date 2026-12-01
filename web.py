@@ -237,6 +237,35 @@ def make_app():
             raise web.HTTPUnauthorized()
         return web.json_response(request.app.get('scanner_status', {'enabled': False}))
     app.router.add_get('/scanner-status', scanner_status)
+    async def gemini_probe(request):
+        # Owner-only diagnostic: fixed upstream, no key persistence or logging.
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        body = await request.json()
+        key = body.get('api_key', '')
+        if not isinstance(key, str) or not key or len(key) > 256:
+            raise web.HTTPBadRequest()
+        parts = [{'text': 'Reply OK'}]
+        if body.get('image'):
+            parts = [{'text': 'Transcribe every MagicDrop promo code exactly, preserving I versus 1 and O versus 0. Give the corresponding case name. Do not infer missing characters. Return JSON only: {"items":[{"code":"...","case":"..."}]}.'},
+                     {'inline_data': {'mime_type': 'image/jpeg', 'data': body['image']}}]
+        started = asyncio.get_running_loop().time()
+        try:
+            async with request.app['session'].post(
+                'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
+                headers={'x-goog-api-key': key}, json={'contents': [{'parts': parts}]},
+                timeout=aiohttp.ClientTimeout(total=40)) as response:
+                data = await response.json()
+                texts = [part.get('text', '') for candidate in data.get('candidates', [])
+                         for part in candidate.get('content', {}).get('parts', [])]
+                return web.json_response({'upstream_status': response.status,
+                    'seconds': round(asyncio.get_running_loop().time()-started, 2),
+                    'text': '\n'.join(texts),
+                    'error': str(data.get('error', {}).get('message', '')).replace(key, '[redacted]')})
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return web.json_response({'error': 'upstream_connection_failed'}, status=502)
+    app.router.add_post('/admin/gemini-probe', gemini_probe)
+
     app.on_startup.append(startup)
     app.on_cleanup.append(cleanup)
     return app
