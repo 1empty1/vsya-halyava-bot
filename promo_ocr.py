@@ -90,6 +90,7 @@ class PhotoPromos:
                 result=json.loads(output)
                 log.info('Photo OCR child peak_rss_mb=%s', result.get('peak_rss_mb', 'unknown'))
                 self.status['ocr_backend']=result.get('backend','local')
+                self.status['ocr_fallback_reason']=result.get('fallback_reason','')
                 return result['codes']
             finally:
                 if process.returncode is None:
@@ -200,6 +201,7 @@ def make_engine():
 
 def main():
     # Cloud preprocessing stays in a disposable child, isolated from the bot.
+    fallback_reason = ''
     if os.getenv('GROQ_API_KEY'):
         try:
             from cloud_ocr import recognize
@@ -207,7 +209,8 @@ def main():
             print(json.dumps({'codes':codes,'backend':'groq-crops'}))
             return
         except Exception as exc:
-            print('Cloud OCR fallback: '+type(exc).__name__,file=sys.stderr)
+            fallback_reason=type(exc).__name__+':'+str(getattr(exc,'status',''))
+            print('Cloud OCR fallback: '+fallback_reason,file=sys.stderr)
     # Only the child imports the OCR models and image libraries.
     from PIL import Image
     import numpy as np
@@ -218,7 +221,7 @@ def main():
         picture.thumbnail((1600,1600))
         pixels=np.array(picture)[:,:,::-1].copy()
     engine=make_engine()
-    result={'codes':recognize_image(engine,pixels)}
+    result={'codes':recognize_image(engine,pixels),'backend':'local','fallback_reason':fallback_reason}
     if sys.platform!='win32':
         import resource
         result['peak_rss_mb']=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1)
