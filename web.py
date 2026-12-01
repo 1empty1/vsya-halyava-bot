@@ -243,6 +243,9 @@ def make_app():
             raise web.HTTPUnauthorized()
         body = await request.json()
         key = body.get('api_key', '')
+        model = body.get('model', 'gemini-flash-latest')
+        if model not in {'gemini-flash-latest', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'}:
+            raise web.HTTPBadRequest()
         if not isinstance(key, str) or not key or len(key) > 256:
             raise web.HTTPBadRequest()
         parts = [{'text': 'Reply OK'}]
@@ -252,7 +255,7 @@ def make_app():
         started = asyncio.get_running_loop().time()
         try:
             async with request.app['session'].post(
-                'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
+                f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
                 headers={'x-goog-api-key': key}, json={'contents': [{'parts': parts}]},
                 timeout=aiohttp.ClientTimeout(total=40)) as response:
                 data = await response.json()
