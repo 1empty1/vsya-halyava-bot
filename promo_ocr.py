@@ -111,7 +111,8 @@ class PhotoPromos:
         if not new:return
         link=f'https://t.me/{username}/{post_id}' if username else (f'https://t.me/c/{str(chat_id).removeprefix("-100")}/{post_id}' if chat_id else '')
         text='✈️ TELEGRAM | MAGIC DROP · '+html.escape(str(title or username or chat_id))+'\n\n'
-        text+='\n\n'.join(('📦 '+html.escape(records[c])+'\n' if records.get(c) else '')+'🔑 <code>'+c+'</code>' for c in new)
+        display=list(dict.fromkeys(values)) if photos else new
+        text+='\n\n'.join(('📦 '+html.escape(records[c])+'\n' if records.get(c) else '')+'🔑 <code>'+c+'</code>' for c in display)
         text+='\n\n📷 Распознано с картинки. Проверь похожие символы 0/O и 1/I в оригинале.'
         if link:text+='\n📢 Оригинал: '+link
         if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:

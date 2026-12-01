@@ -35,3 +35,16 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(caption_cases(text,2),['Bandurka','Запрещенное'])
   self.assertEqual(caption_cases(text,3),[])
   self.assertEqual(caption_cases('2) Кейс Админ (деп)',1),[])
+
+ async def test_photo_keeps_seen_case_when_other_codes_are_new(self):
+  client=SimpleNamespace(send_file=AsyncMock(),send_message=AsyncMock())
+  seen={'MD-AW8Z-NIDR-Z3EZ'}
+  saved=[]
+  service=PhotoPromos(client,1,seen,lambda *a:saved.append(a),{})
+  items=[{'code':'MD-X8ES-P3S4-4LO3','case':'Bandurka'},{'code':'MD-AW8Z-NIDR-Z3EZ','case':'Запрещенное'}]
+  await service.publish(items,3,'magicproverka','Test',photos=[object()])
+  self.assertIn('MD-AW8Z-NIDR-Z3EZ',client.send_file.call_args.kwargs['caption'])
+  self.assertIn('Запрещенное',client.send_file.call_args.kwargs['caption'])
+  self.assertEqual(len(saved),1)
+  await service.publish(items,4,'magicproverka','Test',photos=[object()])
+  self.assertEqual(client.send_file.await_count,1)
