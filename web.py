@@ -268,6 +268,30 @@ def make_app():
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return web.json_response({'error': 'upstream_connection_failed'}, status=502)
     app.router.add_post('/admin/gemini-probe', gemini_probe)
+    async def ocr_probe(request):
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        import tempfile
+        import base64
+        import sys
+        body=await request.json()
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'probe.jpg'
+            path.write_bytes(base64.b64decode(body['image'],validate=True))
+            started=asyncio.get_running_loop().time()
+            process=await asyncio.create_subprocess_exec(sys.executable,str(Path(__file__).with_name('promo_ocr.py')),str(path),stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
+            try:
+                output,_=await asyncio.wait_for(process.communicate(),90)
+                if process.returncode:raise web.HTTPBadGateway()
+                result=json.loads(output)
+                result['seconds']=round(asyncio.get_running_loop().time()-started,2)
+                return web.json_response(result)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.communicate()
+    app.router.add_post('/admin/ocr-probe', ocr_probe)
+
 
     app.on_startup.append(startup)
     app.on_cleanup.append(cleanup)

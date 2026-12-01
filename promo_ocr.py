@@ -1,4 +1,5 @@
 """Bounded photo OCR queue; heavy inference runs in a disposable subprocess."""
+import html
 import asyncio
 import json
 import logging
@@ -88,21 +89,24 @@ class PhotoPromos:
                 if process.returncode:raise RuntimeError('OCR subprocess failed')
                 result=json.loads(output)
                 log.info('Photo OCR child peak_rss_mb=%s', result.get('peak_rss_mb', 'unknown'))
-                return [r['code'] for r in result['codes']]
+                self.status['ocr_backend']=result.get('backend','local')
+                return result['codes']
             finally:
                 if process.returncode is None:
                     process.kill()
                     await process.communicate()
 
     async def publish(self,codes,post_id,username,title,chat_id=None):
-        new=list(dict.fromkeys(c for c in codes if c not in self.seen))
+        records={c['code']:c.get('case','') for c in codes if isinstance(c,dict)}
+        values=[c['code'] if isinstance(c,dict) else c for c in codes]
+        new=list(dict.fromkeys(c for c in values if c not in self.seen))
         if not new:return
         link=f'https://t.me/{username}/{post_id}' if username else (f'https://t.me/c/{str(chat_id).removeprefix("-100")}/{post_id}' if chat_id else '')
-        text='✈️ TELEGRAM | MAGIC DROP · '+str(title or username or chat_id)+'\n\n'
-        text+='\n'.join('🔑 '+c for c in new)
+        text='✈️ TELEGRAM | MAGIC DROP · '+html.escape(str(title or username or chat_id))+'\n\n'
+        text+='\n\n'.join(('📦 '+html.escape(records[c])+'\n' if records.get(c) else '')+'🔑 <code>'+c+'</code>' for c in new)
         text+='\n\n📷 Распознано с картинки. Проверь похожие символы 0/O и 1/I в оригинале.'
         if link:text+='\n📢 Оригинал: '+link
-        await self.client.send_message(self.destination,text,parse_mode=None,link_preview=False)
+        await self.client.send_message(self.destination,text,parse_mode='html',link_preview=False)
         for code in new:
             self.seen.add(code)
             self.save_promo(code,title or username or str(chat_id),'TELEGRAM',time.strftime('%H:%M:%S'))
@@ -126,7 +130,7 @@ class PhotoPromos:
                         await asyncio.sleep(5)
                 self.status['ocr_last_processed_at']=int(time.time())
                 self.status['ocr_last_seconds']=round(time.monotonic()-start,1)
-                log.info('Photo OCR chat=%s post=%s codes=%s elapsed=%.1fs',chat_id,key[1],len(set(codes)),time.monotonic()-start)
+                log.info('Photo OCR chat=%s post=%s codes=%s elapsed=%.1fs',chat_id,key[1],len({c['code'] if isinstance(c,dict) else c for c in codes}),time.monotonic()-start)
             except asyncio.CancelledError:raise
             except Exception as exc:
                 self.accepted.pop(key,None)
@@ -195,6 +199,15 @@ def make_engine():
 
 
 def main():
+    # Cloud preprocessing stays in a disposable child, isolated from the bot.
+    if os.getenv('GROQ_API_KEY'):
+        try:
+            from cloud_ocr import recognize
+            codes=recognize(sys.argv[1],os.environ['GROQ_API_KEY'])
+            print(json.dumps({'codes':codes,'backend':'groq-crops'}))
+            return
+        except Exception as exc:
+            print('Cloud OCR fallback: '+type(exc).__name__,file=sys.stderr)
     # Only the child imports the OCR models and image libraries.
     from PIL import Image
     import numpy as np
