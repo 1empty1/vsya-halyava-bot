@@ -35,6 +35,13 @@ def photos_for_message(message):
             photos.append(p)
     return photos
 
+def caption_cases(text, count):
+    matches=re.findall(r'^\s*(\d+)[).]\s*Кейс\s+(.+?)(?=\s*\(|$)', text or '', re.M | re.I)
+    if len(matches)!=count or [int(n) for n,_ in matches]!=list(range(1,count+1)):
+        return []
+    return [name.strip().strip('«»"') for _,name in matches]
+
+
 class PhotoPromos:
     def __init__(self, client, destination, seen, save_promo, status):
         self.client,self.destination,self.seen,self.save_promo,self.status=client,destination,seen,save_promo,status
@@ -49,7 +56,7 @@ class PhotoPromos:
         if not photos:return False
         key=(chat_id,message.id,tuple(getattr(p,'id',None) for p in photos))
         if key in self.accepted:return False
-        try:self.queue.put_nowait((key,photos,chat_id,username,title))
+        try:self.queue.put_nowait((key,photos,chat_id,username,title,getattr(message,'raw_text','') or getattr(message,'message','') or ''))
         except asyncio.QueueFull:
             self.status['ocr_last_error']='queue_full'
             log.warning('Photo OCR queue full; post=%s chat=%s',message.id,chat_id)
@@ -97,7 +104,7 @@ class PhotoPromos:
                     process.kill()
                     await process.communicate()
 
-    async def publish(self,codes,post_id,username,title,chat_id=None):
+    async def publish(self,codes,post_id,username,title,chat_id=None,photos=None):
         records={c['code']:c.get('case','') for c in codes if isinstance(c,dict)}
         values=[c['code'] if isinstance(c,dict) else c for c in codes]
         new=list(dict.fromkeys(c for c in values if c not in self.seen))
@@ -107,7 +114,13 @@ class PhotoPromos:
         text+='\n\n'.join(('📦 '+html.escape(records[c])+'\n' if records.get(c) else '')+'🔑 <code>'+c+'</code>' for c in new)
         text+='\n\n📷 Распознано с картинки. Проверь похожие символы 0/O и 1/I в оригинале.'
         if link:text+='\n📢 Оригинал: '+link
-        await self.client.send_message(self.destination,text,parse_mode='html',link_preview=False)
+        if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
+            await self.client.send_file(self.destination,photos[0] if len(photos)==1 else photos,caption=text,parse_mode='html')
+        elif photos:
+            await self.client.send_file(self.destination,photos[0] if len(photos)==1 else photos,caption='📷 '+link)
+            await self.client.send_message(self.destination,text,parse_mode='html',link_preview=False)
+        else:
+            await self.client.send_message(self.destination,text,parse_mode='html',link_preview=False)
         for code in new:
             self.seen.add(code)
             self.save_promo(code,title or username or str(chat_id),'TELEGRAM',time.strftime('%H:%M:%S'))
@@ -115,15 +128,18 @@ class PhotoPromos:
 
     async def run(self):
         while True:
-            key,photos,chat_id,username,title=await self.queue.get()
+            key,photos,chat_id,username,title,caption=await self.queue.get()
             self.status['ocr']='processing';start=time.monotonic()
             codes=[]
             try:
                 for photo in photos:
                     codes.extend(await self.recognize(photo))
+                names=caption_cases(caption,len(codes)) if len(photos)==1 else []
+                if names:
+                    codes=[dict(item,case=name) if isinstance(item,dict) else {'code':item,'case':name} for item,name in zip(codes,names)]
                 for attempt in range(3):
                     try:
-                        await self.publish(codes,key[1],username,title,chat_id)
+                        await self.publish(codes,key[1],username,title,chat_id,photos)
                         break
                     except asyncio.CancelledError:raise
                     except Exception:

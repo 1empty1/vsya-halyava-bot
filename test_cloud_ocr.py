@@ -19,3 +19,19 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
   self.assertIn('<code>MD-ABCD-EFGH-IJKL</code>',args.args[1])
   self.assertIn('&lt;Admin&gt;',args.args[1])
   self.assertIn('MD-ABCD-EFGH-IJKL',seen)
+
+ async def test_photo_caption_preserves_code_format(self):
+  client=SimpleNamespace(send_file=AsyncMock(),send_message=AsyncMock())
+  service=PhotoPromos(client,1,set(),lambda *a:None,{})
+  photo=object()
+  await service.publish([{'code':'MD-ABCD-EFGH-IJKL','case':'Админ'}],4,'magicproverka','Test',photos=[photo])
+  client.send_message.assert_not_awaited()
+  self.assertIs(client.send_file.call_args.args[1],photo)
+  self.assertIn('📦 Админ',client.send_file.call_args.kwargs['caption'])
+  self.assertIn('<code>MD-ABCD-EFGH-IJKL</code>',client.send_file.call_args.kwargs['caption'])
+ def test_caption_names_require_complete_numbering(self):
+  from promo_ocr import caption_cases
+  text='1) Кейс Bandurka (деп от 1800)\n2) Кейс Запрещенное (деп от 1400)'
+  self.assertEqual(caption_cases(text,2),['Bandurka','Запрещенное'])
+  self.assertEqual(caption_cases(text,3),[])
+  self.assertEqual(caption_cases('2) Кейс Админ (деп)',1),[])
