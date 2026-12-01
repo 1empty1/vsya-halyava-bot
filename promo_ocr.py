@@ -209,7 +209,7 @@ def main():
             print(json.dumps({'codes':codes,'backend':'groq-crops'}))
             return
         except Exception as exc:
-            fallback_reason=type(exc).__name__+':'+str(getattr(exc,'status',''))
+            fallback_reason=type(exc).__name__+':'+(str(exc) if type(exc) is ValueError else str(getattr(exc,'status','')))
             print('Cloud OCR fallback: '+fallback_reason,file=sys.stderr)
     # Only the child imports the OCR models and image libraries.
     from PIL import Image
