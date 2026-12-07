@@ -1071,6 +1071,8 @@ class TwitchScanner(commands.Bot):
                     if code and code.replace('_', '').replace('-', '').isalnum():
                         raffles_caser_matches.append(code)
         new_raffles = []
+        if getattr(self, 'magic_giveaways', None):
+            self.magic_giveaways.enqueue(text, 'TWITCH', channel)
         for raffle_code in all_upgrader_raffles:
             raffle_url = None
             for link in ANY_UPGRADER_RAFFLE.findall(text) + ANY_UPGRADER_RAFFLE_USERNAME.findall(text):
@@ -1262,6 +1264,12 @@ async def start_scanners(msg_queue, runtime=None):
     chat_resolver = ChatResolver()
     from promo_ocr import PhotoPromos
     photo_promos = PhotoPromos(tg_client, TG_FORWARD_GROUP, SEEN_PROMOS, save_promo, msg_queue.status)
+    from magic_giveaways import GiveawayQueue
+    magic_giveaways = GiveawayQueue(DB_PATH)
+    twitch_bot.magic_giveaways = magic_giveaways
+    async def save_giveaways():
+        if runtime is not None:
+            await runtime['scanner_checkpoint'].save(runtime['scanner_store'])
 
     @tg_client.on(events.NewMessage(incoming=True, outgoing=True))
     async def tg_handler(event):
@@ -1336,6 +1344,7 @@ async def start_scanners(msg_queue, runtime=None):
             text = telegram_message_text(event.message)
             post_id = event.message.id
             link_src, link_labels = inline_entity_links(event.message)
+            magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or channel_name)
             raffles_upgrader_matches = RAFFLES_UPGRADER_PATTERN.findall(text)
             raffles_upgrader_username = RAFFLES_UPGRADER_USERNAME_PATTERN.findall(text)
             raffles_caser_matches = RAFFLES_CASER_PATTERN.findall(text)
@@ -1559,7 +1568,7 @@ async def start_scanners(msg_queue, runtime=None):
             await asyncio.sleep(1)
         await photo_promos.recover(ocr_source_enabled)
 
-    tasks = [asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
+    tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
     try:
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:
