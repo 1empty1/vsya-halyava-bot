@@ -44,7 +44,8 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(service.queue.qsize(),0)
   self.assertTrue(service.enqueue(m,101,'MagicProverka','Source'))
   self.assertTrue(service.enqueue(m,102,'bandurka34','Source'))
-  self.assertEqual(service.queue.qsize(),2)
+  self.assertTrue(service.enqueue(m,103,'Team1uke','Source'))
+  self.assertEqual(service.queue.qsize(),3)
 
  async def test_restart_recovers_recent_allowed_sources_only(self):
   import time

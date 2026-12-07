@@ -5,6 +5,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 class CloudTests(unittest.IsolatedAsyncioTestCase):
+ def test_non_promo_crop_rows_are_explicitly_empty(self):
+  from cloud_ocr import promo_rows
+  self.assertEqual(promo_rows(['MD-ABCD-EFGH-IJKL','',''],3),['MD-ABCD-EFGH-IJKL'])
+  for rows,count in [(['MD-INVALID',''],2),([''],1),(['MD-ABCD-EFGH-IJKL'],2)]:
+   with self.assertRaises(ValueError):promo_rows(rows,count)
  def test_reject_partial_and_malformed(self):
   for text in ['{"items":[]}', '{"items":[{"code":"MD-INVALID"}]}']:
    with self.assertRaises(ValueError):parse(text,1)

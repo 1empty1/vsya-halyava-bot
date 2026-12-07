@@ -12,7 +12,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 log = logging.getLogger('promo-ocr')
-OCR_CHANNELS = frozenset({'bandurka34', 'magicproverka'})
+OCR_CHANNELS = frozenset({'bandurka34', 'magicproverka', 'team1uke'})
 CODE = re.compile(r'(?<![A-Z0-9])MD-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}(?![A-Z0-9])')
 
 def extract_codes(rows):

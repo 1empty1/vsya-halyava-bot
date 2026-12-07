@@ -250,6 +250,20 @@ def make_app():
         jobs = [dict(r) for r in request.app['store'].db.execute('SELECT id,action,platform,name,state,result FROM admin_jobs ORDER BY id DESC LIMIT 30')]
         return web.json_response({'channels': channels, 'jobs': jobs}, headers={'Cache-Control':'no-store'})
     app.router.add_get('/admin/channels-audit', channels_audit)
+    async def channel_add(request):
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        from admin import normalize_channel
+        body = await request.json()
+        if not isinstance(body, dict) or body.get('platform') not in ('TELEGRAM', 'TWITCH') or not isinstance(body.get('name'), str):
+            raise web.HTTPBadRequest()
+        try:
+            name = normalize_channel(body['name'], body['platform'])
+        except ValueError:
+            raise web.HTTPBadRequest()
+        result = await asyncio.wait_for(request.app['bot'].admin.apply({'action':'add', 'platform':body['platform'], 'name':name}), 60)
+        return web.json_response({'result': result}, headers={'Cache-Control':'no-store'})
+    app.router.add_post('/admin/channels-add', channel_add)
     async def gemini_probe(request):
         # Owner-only diagnostic: fixed upstream, no key persistence or logging.
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
