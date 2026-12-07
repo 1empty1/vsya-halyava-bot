@@ -41,6 +41,15 @@ def normalize_channel(value, platform):
         raise ValueError('Укажи публичный username канала. Ссылки на посты и приглашения пока не поддерживаются.')
     return value.lower()
 
+def channel_exists(db, name, platform):
+    for record in db.execute('SELECT name FROM channels WHERE platform=?', (platform,)):
+        try:
+            if normalize_channel(record[0], platform) == name:
+                return True
+        except ValueError:
+            continue
+    return False
+
 class Admin:
     def __init__(self, bot, app, owners):
         self.bot, self.app, self.owners = bot, app, set(owners)
@@ -275,6 +284,13 @@ class Admin:
                 if len(parts) != 2:
                     raise ValueError(f'Пример: {cmd} username')
                 name = normalize_channel(parts[1], platform)
+                if cmd.startswith('/add'):
+                    latest = self.db.execute("SELECT action FROM admin_jobs WHERE platform=? AND name=? AND state='pending' ORDER BY id DESC LIMIT 1", (platform, name)).fetchone()
+                    if latest and latest['action'] == 'add':
+                        raise ValueError('⏳ Этот канал уже в очереди на добавление.')
+                    scanner = self.app.get('scanner_store')
+                    if not latest and scanner and channel_exists(scanner.db, name, platform):
+                        raise ValueError(f'ℹ️ Уже добавлен: {platform} {name}.')
                 with self.db:
                     self.db.execute('INSERT OR IGNORE INTO admin_jobs(chat_id,message_id,action,platform,name) VALUES(?,?,?,?,?)',
                                     (sender,message['message_id'],'add' if cmd.startswith('/add') else 'delete',platform,name))
@@ -296,9 +312,11 @@ class Admin:
         scanner = self.app.get('scanner_store')
         if scanner is None:
             raise RuntimeError('Scanner not started')
-        name, platform = row['name'], row['platform']
+        platform = row['platform']
+        name = normalize_channel(row['name'], platform) if row['action'] == 'add' else row['name']
         db = scanner.db
-        if row['action'] == 'add' and platform == 'TELEGRAM':
+        exists = channel_exists(db, name, platform)
+        if row['action'] == 'add' and not exists and platform == 'TELEGRAM':
             client = self.app.get('scanner_telegram_client')
             if client is None or not client.is_connected():
                 raise RuntimeError('Telegram reconnecting')
@@ -307,7 +325,7 @@ class Admin:
                 raise ValueError('Это не публичный Telegram-канал.')
             await client(JoinChannelRequest(entity))
             name = (entity.username or name).lower()
-        elif row['action'] == 'add' and platform == 'TWITCH':
+        elif row['action'] == 'add' and not exists and platform == 'TWITCH':
             query = 'query($login:String!){user(login:$login){id}}'
             async with self.app['session'].post('https://gql.twitch.tv/gql', headers={'Client-Id':'kimne78kx3ncx6brgo4mv6wki5h1ko'}, json={'query':query,'variables':{'login':name}}) as response:
                 response.raise_for_status()
@@ -318,7 +336,8 @@ class Admin:
                 raise ValueError('Twitch-канал не найден.')
         with db:
             if row['action'] == 'add':
-                if not db.execute('SELECT 1 FROM channels WHERE lower(name)=? AND platform=?', (name, platform)).fetchone():
+                exists = channel_exists(db, name, platform)
+                if not exists:
                     db.execute('INSERT INTO channels(name,platform) VALUES(?,?)', (name,platform))
             else:
                 # Compare normalized forms to support legacy @names and URL entries.
@@ -335,7 +354,7 @@ class Admin:
         # Save before reporting successful completion; transient failures retry idempotently.
         await self.app['scanner_checkpoint'].save(scanner)
         s['checkpoint_at'] = int(time.time())
-        return ('Добавлен' if row['action']=='add' else 'Убран из сканирования') + f': {platform} {name}. Сохранено в Supabase.'
+        return (('Уже добавлен' if exists else 'Добавлен') if row['action']=='add' else 'Убран из сканирования') + f': {platform} {name}. Сохранено в Supabase.'
 
     async def worker(self):
         while True:

@@ -240,6 +240,16 @@ def make_app():
             raise web.HTTPUnauthorized()
         return web.json_response(request.app.get('scanner_status', {'enabled': False}))
     app.router.add_get('/scanner-status', scanner_status)
+    async def channels_audit(request):
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        scanner = request.app.get('scanner_store')
+        if scanner is None:
+            raise web.HTTPServiceUnavailable()
+        channels = [dict(r) for r in scanner.db.execute('SELECT id,name,platform FROM channels ORDER BY id')]
+        jobs = [dict(r) for r in request.app['store'].db.execute('SELECT id,action,platform,name,state,result FROM admin_jobs ORDER BY id DESC LIMIT 30')]
+        return web.json_response({'channels': channels, 'jobs': jobs}, headers={'Cache-Control':'no-store'})
+    app.router.add_get('/admin/channels-audit', channels_audit)
     async def gemini_probe(request):
         # Owner-only diagnostic: fixed upstream, no key persistence or logging.
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):

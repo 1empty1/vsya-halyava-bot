@@ -14,6 +14,8 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.admin = Admin(self.bot, {}, {875615377})
         self.bot.admin = self.admin
     def tearDown(self):
+        if self.admin.app.get('scanner_store'):
+            self.admin.app['scanner_store'].db.close()
         self.store.db.close()
         self.tmp.cleanup()
     async def test_non_admin_cannot_enqueue(self):
@@ -31,6 +33,29 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_groups_cannot_admin(self):
         await self.bot.update({'message': {'message_id': 1, 'from': {'id': 875615377}, 'chat': {'id': -200, 'type': 'group'}, 'text': '/addtg example'}})
         self.assertEqual(self.admin.jobs(), [])
+
+    async def test_duplicate_pending_source_not_enqueued(self):
+        for mid, name in [(80, '@Example'), (81, 'https://t.me/example')]:
+            await self.bot.update({'message': {'message_id': mid, 'from': {'id':875615377}, 'chat': {'id':875615377,'type':'private'}, 'text':'/addtg '+name}})
+        self.assertEqual(len(self.admin.jobs()), 1)
+        self.assertIn('очереди', self.bot.api.call_args.kwargs['text'])
+
+    async def test_legacy_existing_source_skips_network_and_saves_retry(self):
+        from types import SimpleNamespace
+        scanner = Store(Path(self.tmp.name)/'scanner.db')
+        self.addCleanup(scanner.db.close)
+        scanner.db.execute('CREATE TABLE channels(id INTEGER PRIMARY KEY,name TEXT,platform TEXT)')
+        scanner.db.execute("INSERT INTO channels(name,platform) VALUES('https://t.me/Example','TELEGRAM')")
+        scanner.db.commit()
+        save = AsyncMock(side_effect=[RuntimeError('temporary checkpoint failure'), None])
+        self.admin.app.update(scanner_store=scanner, scanner_checkpoint=SimpleNamespace(save=save))
+        row = {'action':'add','platform':'TELEGRAM','name':'example'}
+        with self.assertRaises(RuntimeError):
+            await self.admin.apply(row)
+        result = await self.admin.apply(row)
+        self.assertIn('Уже добавлен', result)
+        self.assertEqual(save.await_count, 2)
+        self.assertEqual(scanner.db.execute('SELECT count(*) FROM channels').fetchone()[0],1)
     async def test_invalid_input_not_queued(self):
         await self.bot.update({'message': {'message_id': 1, 'from': {'id': 875615377}, 'chat': {'id': 875615377, 'type': 'private'}, 'text': '/addtg https://evil.example/test'}})
         self.assertEqual(self.admin.jobs(), [])
