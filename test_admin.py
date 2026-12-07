@@ -65,6 +65,20 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         for value in ('https://t.me/+secret','https://t.me/example/99','https://t.me.evil/test','a b'):
             with self.assertRaises(ValueError): normalize_channel(value,'TELEGRAM')
 
+    def test_database_duplicate_migration_preserves_backup_and_platforms(self):
+        import sqlite3
+        from admin import migrate_channel_duplicates
+        db = self.store.db
+        db.execute('CREATE TABLE channels(id INTEGER PRIMARY KEY,name TEXT,platform TEXT)')
+        db.executemany('INSERT INTO channels(name,platform) VALUES(?,?)', [('strogo','TWITCH'),('StRoGo','TWITCH'),('strogo','TELEGRAM')])
+        db.commit()
+        self.assertEqual(migrate_channel_duplicates(db),1)
+        self.assertEqual(migrate_channel_duplicates(db),0)
+        self.assertEqual(db.execute('SELECT count(*) FROM channels').fetchone()[0],2)
+        self.assertEqual(db.execute('SELECT name FROM channel_duplicates_backup').fetchone()[0],'StRoGo')
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO channels(name,platform) VALUES('STROGO','TWITCH')")
+
     async def test_telegram_add_saved_and_idempotent(self):
         from types import SimpleNamespace
         scanner = Store(Path(self.tmp.name)/'scanner.db')

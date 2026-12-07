@@ -49,6 +49,11 @@ async def start(app):
     scanner.init_db()
     scanner.load_seen_promos_from_db()
     store = Store(path)
+    from admin import migrate_channel_duplicates
+    removed = migrate_channel_duplicates(store.db)
+    if removed:
+        await checkpoint.save(store)
+        log.info('Archived %s duplicate source rows', removed)
     app['scanner_store'] = store
     app['scanner_checkpoint'] = checkpoint
     status = {'enabled': True, 'telegram': 'starting', 'twitch': 'starting', 'vk': 'starting',

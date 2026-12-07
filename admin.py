@@ -41,6 +41,16 @@ def normalize_channel(value, platform):
         raise ValueError('Укажи публичный username канала. Ссылки на посты и приглашения пока не поддерживаются.')
     return value.lower()
 
+def migrate_channel_duplicates(db):
+    """Keep the oldest source row; retain removed rows for recovery."""
+    with db:
+        db.execute('CREATE TABLE IF NOT EXISTS channel_duplicates_backup(id INTEGER PRIMARY KEY,name TEXT,platform TEXT)')
+        duplicates = db.execute('SELECT id,name,platform FROM channels WHERE id NOT IN (SELECT min(id) FROM channels GROUP BY platform,lower(trim(name)))').fetchall()
+        db.executemany('INSERT OR IGNORE INTO channel_duplicates_backup(id,name,platform) VALUES(?,?,?)', [tuple(r) for r in duplicates])
+        db.executemany('DELETE FROM channels WHERE id=?', [(r[0],) for r in duplicates])
+        db.execute('CREATE UNIQUE INDEX IF NOT EXISTS channels_unique_name ON channels(platform,lower(trim(name)))')
+    return len(duplicates)
+
 def channel_exists(db, name, platform):
     for record in db.execute('SELECT name FROM channels WHERE platform=?', (platform,)):
         try:
