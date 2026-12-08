@@ -1344,7 +1344,7 @@ async def start_scanners(msg_queue, runtime=None):
             text = telegram_message_text(event.message)
             post_id = event.message.id
             link_src, link_labels = inline_entity_links(event.message)
-            magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or channel_name)
+            magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id)
             raffles_upgrader_matches = RAFFLES_UPGRADER_PATTERN.findall(text)
             raffles_upgrader_username = RAFFLES_UPGRADER_USERNAME_PATTERN.findall(text)
             raffles_caser_matches = RAFFLES_CASER_PATTERN.findall(text)

@@ -24,6 +24,14 @@ class GiveawayTests(unittest.IsolatedAsyncioTestCase):
   calls=[n for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=='enqueue' and 'magic_giveaways' in ast.unparse(n.func)]
   self.assertEqual(len(calls),2)
   self.assertTrue(any('link_src' in ast.unparse(n) for n in calls))
+ def test_private_channel_giveaway_source(self):
+  import ast
+  tree=ast.parse(Path(__file__).with_name('scanner_cloud.py').read_text(encoding='utf-8-sig'))
+  calls=[n for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=='enqueue' and 'magic_giveaways' in ast.unparse(n.func)]
+  call=next(n for n in calls if isinstance(n.args[1],ast.Constant) and n.args[1].value=='TELEGRAM')
+  expr=compile(ast.Expression(call.args[2]),'<source>','eval')
+  self.assertEqual(eval(expr,{},dict(chat_username=None,chat_title='Private',chat_id='-1003272456331')),'Private')
+  self.assertEqual(eval(expr,{},dict(chat_username=None,chat_title=None,chat_id='-1003272456331')),'-1003272456331')
  async def test_cross_source_restart_dedup_and_new_id(self):
   q=GiveawayQueue(self.path);url='https://magic-drop.win/giveaway/marklinck/8202cf'
   self.assertEqual(q.enqueue(url,'TWITCH','one'),1)
