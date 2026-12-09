@@ -1339,11 +1339,11 @@ async def start_scanners(msg_queue, runtime=None):
                         msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ ЧАТА]: {e}\n')
             return
         if is_target:
-            photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title)
             timing_log.info('RECEIVE chat=%s post=%s kind=%s age=%s lookup=%.3fs', event.chat_id, event.message.id, 'edit' if getattr(event.message, 'edit_date', None) else 'new', round(age, 3) if age is not None else 'unknown', time.monotonic() - received_at)
             text = telegram_message_text(event.message)
             post_id = event.message.id
             link_src, link_labels = inline_entity_links(event.message)
+            photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels)
             magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id)
             raffles_upgrader_matches = RAFFLES_UPGRADER_PATTERN.findall(text)
             raffles_upgrader_username = RAFFLES_UPGRADER_USERNAME_PATTERN.findall(text)

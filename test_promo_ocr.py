@@ -2,9 +2,27 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from promo_ocr import extract_codes, photos_for_message, PhotoPromos
+from promo_ocr import extract_codes, photos_for_message, PhotoPromos, caption_cases, case_links_from_labels, text_link_labels
 
 class OCRTests(unittest.IsolatedAsyncioTestCase):
+ def test_case_links_are_matched_by_embedded_label(self):
+  caption='1) Кейс Bandurka (деп от 1800)\n2) Кейс Запрещенное (деп от 1400)'
+  names=caption_cases(caption,2)
+  links={'https://magic-drop.win/case/bandurka':'Bandurka','https://magic-drop.win/case/restricted':'Запрещенное'}
+  self.assertEqual(names,['Bandurka','Запрещенное'])
+  self.assertEqual(case_links_from_labels(names,links),['https://magic-drop.win/case/bandurka','https://magic-drop.win/case/restricted'])
+
+ def test_case_links_reject_non_case_and_unmatched_urls(self):
+  self.assertEqual(case_links_from_labels(['Bandurka'],{'https://evil.test/case/bandurka':'Bandurka'}),[''])
+  self.assertEqual(case_links_from_labels(['Other'],{'https://magic-drop.win/case/bandurka':'Bandurka'}),[''])
+
+ def test_telegram_text_link_labels_handle_utf16_offsets(self):
+  from telethon.tl.types import MessageEntityTextUrl
+  text='✈️ Кейс Bandurka'
+  # Telethon offsets use UTF-16 units: the leading plane emoji occupies two.
+  message=SimpleNamespace(message=text,entities=[MessageEntityTextUrl(offset=8,length=8,url='https://magic-drop.win/case/bandurka')])
+  self.assertEqual(text_link_labels(message),{'https://magic-drop.win/case/bandurka':'Bandurka'})
+
  def test_strict_codes_and_no_guessed_characters(self):
   rows=[([], 'MD-BUYS-DRQ8-JCEI', .98),([], 'MD-WM22-I3SU-IZDY', .97),([], 'MD-LOX8-T1TH-XRQ1', .99),([], 'MD-J89O-0K0H-1I1M', .95),([], 'MD-AAAA-BBBB-CCCC', .2),([], 'MD-AAAA-BBBB-CCCCD', .99)]
   self.assertEqual([x['code'] for x in extract_codes(rows)],['MD-BUYS-DRQ8-JCEI','MD-WM22-I3SU-IZDY','MD-LOX8-T1TH-XRQ1','MD-J89O-0K0H-1I1M'])
@@ -17,7 +35,7 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
  async def test_queue_only_target_photo_and_dedup(self):
   service=PhotoPromos(None,0,set(),lambda *x:None,{})
   p=SimpleNamespace(id=7);m=SimpleNamespace(id=1,photo=p,rich_message=None)
-  self.assertTrue(service.enqueue(m,100,'bandurka34','Source'))
+  self.assertTrue(service.enqueue(m,100,'bandurka34','Source',{'https://magic-drop.win/case/a':'A'}))
   self.assertFalse(service.enqueue(m,100,'bandurka34','Source'))
   self.assertEqual(service.queue.qsize(),1)
  async def test_failed_send_does_not_mark_seen(self):
@@ -35,6 +53,16 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(seen,{'MD-AAAA-BBBB-CCCC'});self.assertEqual(len(saved),1)
   await service.publish(['MD-AAAA-BBBB-CCCC'],5,'source','Source')
   self.assertEqual(client.send_message.await_count,1)
+
+ async def test_publish_links_case_name_in_existing_line_format(self):
+  client=SimpleNamespace(send_message=AsyncMock())
+  service=PhotoPromos(client,100,set(),lambda *x:None,{})
+  await service.publish([{'code':'MD-AAAA-BBBB-CCCC','case':'Bandurka','case_url':'https://magic-drop.win/case/bandurka'}],5,'source','Source')
+  text=client.send_message.call_args.kwargs['parse_mode']
+  body=client.send_message.call_args.args[1]
+  self.assertEqual(text,'html')
+  self.assertIn('MD-AAAA-BBBB-CCCC</code> - <a href="https://magic-drop.win/case/bandurka">Bandurka</a>',body)
+  self.assertNotIn('📦 Bandurka',body)
 
  async def test_only_allowlisted_channels_enter_ocr_queue(self):
   service=PhotoPromos(None,0,set(),lambda *x:None,{})

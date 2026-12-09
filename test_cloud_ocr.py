@@ -32,7 +32,7 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
   await service.publish([{'code':'MD-ABCD-EFGH-IJKL','case':'Админ'}],4,'magicproverka','Test',photos=[photo])
   client.send_message.assert_not_awaited()
   self.assertIs(client.send_file.call_args.args[1],photo)
-  self.assertIn('📦 Админ',client.send_file.call_args.kwargs['caption'])
+  self.assertIn('🔑 <code>MD-ABCD-EFGH-IJKL</code> - Админ',client.send_file.call_args.kwargs['caption'])
   self.assertIn('<code>MD-ABCD-EFGH-IJKL</code>',client.send_file.call_args.kwargs['caption'])
  def test_caption_names_require_complete_numbering(self):
   from promo_ocr import caption_cases

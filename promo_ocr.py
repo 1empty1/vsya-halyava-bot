@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 from collections import OrderedDict
 from pathlib import Path
 
@@ -41,6 +42,38 @@ def caption_cases(text, count):
         return []
     return [name.strip().strip('«»"') for _,name in matches]
 
+def case_links_from_labels(names, labels):
+    """Match caption case names to Telegram text-link entities safely."""
+    def normalize(value):
+        value=re.sub(r'<[^>]*>', '', str(value or ''))
+        value=re.sub(r'^\s*кейс\s+', '', value, flags=re.I)
+        return re.sub(r'[^\w]+', '', value, flags=re.UNICODE).casefold()
+    result=[]
+    for name in names:
+        target=normalize(name);found=''
+        for url,label in (labels or {}).items():
+            try:parts=urlsplit(url)
+            except ValueError:continue
+            if (parts.scheme not in ('http','https') or (parts.hostname or '').lower() not in ('magic-drop.win','www.magic-drop.win')
+                    or not parts.path.lower().startswith('/case/')):continue
+            if target and normalize(label)==target:
+                found=url
+                break
+        result.append(found)
+    return result
+
+def text_link_labels(message):
+    """Read visible labels and URLs from Telegram's UTF-16 text entities."""
+    from telethon import helpers
+    from telethon.tl.types import MessageEntityTextUrl
+    text=getattr(message,'message','') or getattr(message,'raw_text','') or ''
+    source=helpers.add_surrogate(text);result={}
+    for entity in getattr(message,'entities',None) or []:
+        if isinstance(entity,MessageEntityTextUrl) and entity.url:
+            label=helpers.del_surrogate(source[entity.offset:entity.offset+entity.length]).strip()
+            if label:result[entity.url]=label
+    return result
+
 
 class PhotoPromos:
     def __init__(self, client, destination, seen, save_promo, status):
@@ -49,14 +82,15 @@ class PhotoPromos:
         self.accepted=OrderedDict()
         self.status['ocr']='ready'
 
-    def enqueue(self, message, chat_id, username, title):
+    def enqueue(self, message, chat_id, username, title, case_labels=None):
         if (username or '').lower() not in OCR_CHANNELS:
             return False
         photos=photos_for_message(message)
         if not photos:return False
         key=(chat_id,message.id,tuple(getattr(p,'id',None) for p in photos))
         if key in self.accepted:return False
-        try:self.queue.put_nowait((key,photos,chat_id,username,title,getattr(message,'raw_text','') or getattr(message,'message','') or ''))
+        if case_labels is None:case_labels=text_link_labels(message)
+        try:self.queue.put_nowait((key,photos,chat_id,username,title,getattr(message,'raw_text','') or getattr(message,'message','') or '',case_labels))
         except asyncio.QueueFull:
             self.status['ocr_last_error']='queue_full'
             log.warning('Photo OCR queue full; post=%s chat=%s',message.id,chat_id)
@@ -112,7 +146,16 @@ class PhotoPromos:
         link=f'https://t.me/{username}/{post_id}' if username else (f'https://t.me/c/{str(chat_id).removeprefix("-100")}/{post_id}' if chat_id else '')
         text='✈️ TELEGRAM | MAGIC DROP · '+html.escape(str(title or username or chat_id))+'\n\n'
         display=list(dict.fromkeys(values)) if photos else new
-        text+='\n\n'.join(('📦 '+html.escape(records[c])+'\n' if records.get(c) else '')+'🔑 <code>'+c+'</code>' for c in display)
+        lines=[]
+        for code in display:
+            line='🔑 <code>'+html.escape(code)+'</code>'
+            case=records.get(code)
+            case_url=next((item.get('case_url','') for item in codes if isinstance(item,dict) and item.get('code')==code),'')
+            if case:
+                escaped=html.escape(case)
+                line+=' - <a href="'+html.escape(case_url,quote=True)+'">'+escaped+'</a>' if case_url else ' - '+escaped
+            lines.append(line)
+        text+='\n\n'.join(lines)
         text+='\n\n📷 Распознано с картинки. Проверь похожие символы 0/O и 1/I в оригинале.'
         if link:text+='\n📢 Оригинал: '+link
         if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
@@ -129,7 +172,7 @@ class PhotoPromos:
 
     async def run(self):
         while True:
-            key,photos,chat_id,username,title,caption=await self.queue.get()
+            key,photos,chat_id,username,title,caption,case_labels=await self.queue.get()
             self.status['ocr']='processing';start=time.monotonic()
             codes=[]
             try:
@@ -138,6 +181,9 @@ class PhotoPromos:
                 names=caption_cases(caption,len(codes)) if len(photos)==1 else []
                 if names:
                     codes=[dict(item,case=name) if isinstance(item,dict) else {'code':item,'case':name} for item,name in zip(codes,names)]
+                names=[item.get('case','') if isinstance(item,dict) else '' for item in codes]
+                links=case_links_from_labels(names,case_labels)
+                codes=[dict(item,case_url=url) if isinstance(item,dict) else item for item,url in zip(codes,links)]
                 for attempt in range(3):
                     try:
                         await self.publish(codes,key[1],username,title,chat_id,photos)
