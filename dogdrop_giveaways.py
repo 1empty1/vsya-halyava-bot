@@ -1,0 +1,87 @@
+"""Permanent cross-platform DogDrop giveaway deduplication and delivery."""
+import asyncio
+import logging
+import re
+import secrets
+import sqlite3
+from contextlib import closing
+from urllib.parse import parse_qs, urlsplit
+
+
+URL_PATTERN = re.compile(
+    r'''(?<![\w./@-])(?:https?://)?(?:www\.)?dogdrop\.io/\?[^\s<>"'\])}]*''',
+    re.IGNORECASE,
+)
+ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+
+
+def extract(text):
+    found = {}
+    for match in URL_PATTERN.finditer(text or ''):
+        raw = match.group().rstrip('.,!:;*')
+        parsed = urlsplit(raw if '://' in raw else 'https://' + raw)
+        if parsed.hostname not in {'dogdrop.io', 'www.dogdrop.io'} or parsed.path != '/':
+            continue
+        values = parse_qs(parsed.query, keep_blank_values=True).get('g', [])
+        if not values or not ID_PATTERN.fullmatch(values[0]):
+            continue
+        giveaway_id = values[0]
+        found.setdefault(giveaway_id, f'https://dogdrop.io/?g={giveaway_id}')
+    return list(found.items())
+
+
+class GiveawayQueue:
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS dogdrop_giveaways(
+                id TEXT PRIMARY KEY,url TEXT NOT NULL,message TEXT NOT NULL,
+                random_id INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending')""")
+
+    def enqueue(self, text, platform, source):
+        added = 0
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for giveaway_id, url in extract(text):
+                message = (f'🎁 РОЗЫГРЫШ | {platform}\n🎯 DogDrop\n📢 Источник: {source}\n\n🔗 {url}')
+                added += db.execute(
+                    'INSERT OR IGNORE INTO dogdrop_giveaways(id,url,message,random_id) VALUES(?,?,?,?)',
+                    (giveaway_id, url, message, secrets.randbits(63)),
+                ).rowcount
+        return added
+
+    async def deliver_one(self, send, save):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT id,message,random_id FROM dogdrop_giveaways WHERE state='pending' ORDER BY rowid LIMIT 1"
+            ).fetchone()
+        if not row:
+            return False
+        await save()
+        await send(row[1], row[2])
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE dogdrop_giveaways SET state='sent' WHERE id=?", (row[0],))
+        await save()
+        return True
+
+    async def run(self, client, destination, save):
+        from telethon.tl.functions.messages import SendMessageRequest
+
+        async def send(message, random_id):
+            peer = await client.get_input_entity(destination)
+            await client(SendMessageRequest(
+                peer=peer, message=message, random_id=random_id, no_webpage=True,
+            ))
+
+        while True:
+            try:
+                if destination and client.is_connected():
+                    if await self.deliver_one(send, save):
+                        continue
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logging.getLogger('dogdrop-giveaways').warning(
+                    'Giveaway delivery retry: %s', type(exc).__name__,
+                )
+                await asyncio.sleep(5)

@@ -11,7 +11,7 @@ from pathlib import Path
 import aiohttp
 
 CATEGORIES = {'betboom': 'BetBoom', 'upgrader': 'Upgrader', 'caser': 'Caser',
-              'magicdrop': 'Magic Drop', 'jabka': 'Жабка'}
+              'magicdrop': 'Magic Drop', 'dogdrop': 'DogDrop', 'jabka': 'Жабка'}
 log = logging.getLogger('halyava')
 
 
@@ -26,6 +26,7 @@ def classify(text):
     for key, pattern in {
         'betboom': r'\bbetboom\b', 'upgrader': r'\bupgrader\b',
         'caser': r'\bcaser\b', 'magicdrop': r'\bMD-[A-Z0-9*?]+|magic[\s.-]*drop',
+        'dogdrop': r'\bdogdrop\b',
         'jabka': r'jabka|жабк',
     }.items():
         if re.search(pattern, header, re.I):
