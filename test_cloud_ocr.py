@@ -5,6 +5,20 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 class CloudTests(unittest.IsolatedAsyncioTestCase):
+ def test_merges_split_glyph_runs_for_one_code_line(self):
+  from cloud_ocr import merge_code_fragments
+  left=[(x,100,20,34,1000) for x in range(0,280,20)]
+  first_part=[(x,100,20,34,1000) for x in range(400,500,20)]
+  second_part=[(x,100,20,34,1000) for x in range(566,726,20)]
+  merged=merge_code_fragments([left,first_part,second_part])
+  self.assertEqual([len(part) for part in merged],[14,13])
+
+ def test_keeps_two_complete_codes_in_same_image_row_separate(self):
+  from cloud_ocr import merge_code_fragments
+  left=[(x,100,20,34,1000) for x in range(0,280,20)]
+  right=[(x,100,20,34,1000) for x in range(400,680,20)]
+  self.assertEqual([len(part) for part in merge_code_fragments([left,right])],[14,14])
+
  def test_non_promo_crop_rows_are_explicitly_empty(self):
   from cloud_ocr import promo_rows
   self.assertEqual(promo_rows(['MD-ABCD-EFGH-IJKL','',''],3),['MD-ABCD-EFGH-IJKL'])

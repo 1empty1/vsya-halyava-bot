@@ -7,6 +7,23 @@ import urllib.request
 
 PATTERN = re.compile(r'MD-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}')
 
+
+def merge_code_fragments(chunks):
+    """Rejoin OCR glyph runs split by a wide dash or letter gap."""
+    merged = []
+    for chunk in chunks:
+        if merged:
+            previous = merged[-1]
+            gap = chunk[0][0] - (previous[-1][0] + previous[-1][2])
+            combined_count = len(previous) + len(chunk)
+            max_height = min(previous[-1][3], chunk[0][3])
+            if 13 <= combined_count <= 17 and gap <= max_height * 2.6:
+                previous.extend(chunk)
+                continue
+        merged.append(list(chunk))
+    return merged
+
+
 def prepare(path):
     import cv2
     import numpy as np
@@ -33,8 +50,8 @@ def prepare(path):
         for g in sorted(group):
             if not chunks or g[0]-(chunks[-1][-1][0]+chunks[-1][-1][2])>g[3]*1.8:chunks.append([])
             chunks[-1].append(g)
-        for chunk in chunks:
-            if not 14<=len(chunk)<=17:continue
+        for chunk in merge_code_fragments(chunks):
+            if not 13<=len(chunk)<=17:continue
             x=min(g[0] for g in chunk);y=min(g[1] for g in chunk)
             right=max(g[0]+g[2] for g in chunk);bottom=max(g[1]+g[3] for g in chunk)
             if 8<(right-x)/(bottom-y)<22:boxes.append((x,y,right,bottom))
