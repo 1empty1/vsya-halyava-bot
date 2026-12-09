@@ -117,3 +117,47 @@ def recognize(path,key):
             if not isinstance(cases,list) or len(cases)!=code_count:cases=['']*code_count
             return parse(json.dumps({'items':[{'code':code,'case':case} for code,case in zip(codes,cases)]}),code_count)
     return asyncio.run(call())
+
+def parse_masked_suffixes(masked_codes,case_names,values):
+    expected=[len(code.rsplit('-',1)[1]) for code in masked_codes]
+    if not masked_codes or len(masked_codes)!=len(case_names) or any(n<1 or n>4 for n in expected):
+        raise ValueError('Masked code and case counts do not match')
+    if not isinstance(values,list) or len(values)!=len(masked_codes):raise ValueError('Masked suffix count mismatch')
+    result=[]
+    for code,suffix,case,n in zip(masked_codes,values,case_names,expected):
+        if not isinstance(suffix,str):raise ValueError('Invalid masked suffix')
+        suffix=re.sub(r'[^A-Z0-9]','',suffix.upper())
+        if len(suffix)!=n:raise ValueError('Unclear masked suffix')
+        full=code[:-n]+suffix
+        if not PATTERN.fullmatch(full):raise ValueError('Invalid completed promo')
+        result.append({'code':full,'case':case})
+    return result
+
+def recognize_masked(path,key,masked_codes,case_names):
+    """Read only the missing suffix glyphs for explicitly masked caption codes."""
+    import asyncio
+    import aiohttp
+    with open(path,'rb') as image:
+        encoded=base64.b64encode(image.read()).decode()
+    expected=[len(code.rsplit('-',1)[1]) for code in masked_codes]
+    if not masked_codes or len(masked_codes)!=len(case_names) or any(n<1 or n>4 for n in expected):
+        raise ValueError('Masked code and case counts do not match')
+    pairs='\n'.join(f'{i+1}. {case_names[i]} — {masked_codes[i]}' for i in range(len(masked_codes)))
+    prompt=('The image contains handwritten suffix characters for these MagicDrop promo codes. '
+            'For each numbered case, transcribe exactly the missing suffix characters shown for that case, in order. '
+            'Do not repeat the prefix. Never infer illegible symbols; return an empty string for an unreadable suffix. '
+            'Return a JSON array of strings only, with exactly '+str(len(masked_codes))+' entries. '
+            'Expected suffix lengths: '+', '.join(map(str,expected))+'.\n'+pairs)
+    async def call():
+        async with aiohttp.ClientSession(trust_env=True,timeout=aiohttp.ClientTimeout(total=25)) as session:
+            async with session.post('https://api.groq.com/openai/v1/chat/completions',
+                json={'model':'qwen/qwen3.8-27b','messages':[{'role':'user','content':[
+                    {'type':'text','text':prompt},
+                    {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,'+encoded}}]}],
+                    'temperature':0,'max_completion_tokens':300},
+                headers={'Authorization':'Bearer '+key}) as response:
+                response.raise_for_status();data=await response.json()
+                text=data['choices'][0]['message']['content'].strip()
+                values=json.loads(re.sub(r'^```(?:json)?\s*|\s*```$','',text))
+                return parse_masked_suffixes(masked_codes,case_names,values)
+    return asyncio.run(call())

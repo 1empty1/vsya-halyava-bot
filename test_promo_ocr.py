@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from promo_ocr import extract_codes, photos_for_message, PhotoPromos, caption_cases, case_links_from_labels, text_link_labels
+from promo_ocr import extract_codes, photos_for_message, PhotoPromos, caption_cases, case_links_from_labels, text_link_labels, masked_codes_from_caption, linked_case_names, OCR_CHANNELS
 
 class OCRTests(unittest.IsolatedAsyncioTestCase):
  def test_case_links_are_matched_by_embedded_label(self):
@@ -22,6 +22,13 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   # Telethon offsets use UTF-16 units: the leading plane emoji occupies two.
   message=SimpleNamespace(message=text,entities=[MessageEntityTextUrl(offset=8,length=8,url='https://magic-drop.win/case/bandurka')])
   self.assertEqual(text_link_labels(message),{'https://magic-drop.win/case/bandurka':'Bandurka'})
+
+ def test_masked_suffix_codes_and_linked_case_names(self):
+  caption='Ядерный Кейс за 79р - MD-G72L-THYL-****\nЖаб Жабыч за 229р - MD-HF4R-BLXU-****'
+  links={'https://magic-drop.win/case/nuclear':'Ядерный Кейс','https://magic-drop.win/case/team_spirit_zhab':'Жаб Жабыч'}
+  self.assertEqual(masked_codes_from_caption(caption),['MD-G72L-THYL-****','MD-HF4R-BLXU-****'])
+  self.assertEqual(linked_case_names(caption,links,2),['Ядерный Кейс','Жаб Жабыч'])
+  self.assertIn('plusvibeee',OCR_CHANNELS)
 
  def test_strict_codes_and_no_guessed_characters(self):
   rows=[([], 'MD-BUYS-DRQ8-JCEI', .98),([], 'MD-WM22-I3SU-IZDY', .97),([], 'MD-LOX8-T1TH-XRQ1', .99),([], 'MD-J89O-0K0H-1I1M', .95),([], 'MD-AAAA-BBBB-CCCC', .2),([], 'MD-AAAA-BBBB-CCCCD', .99)]

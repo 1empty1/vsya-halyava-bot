@@ -13,8 +13,9 @@ from collections import OrderedDict
 from pathlib import Path
 
 log = logging.getLogger('promo-ocr')
-OCR_CHANNELS = frozenset({'bandurka34', 'magicproverka', 'team1uke'})
+OCR_CHANNELS = frozenset({'bandurka34', 'magicproverka', 'team1uke', 'plusvibeee'})
 CODE = re.compile(r'(?<![A-Z0-9])MD-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}(?![A-Z0-9])')
+MASKED_CODE = re.compile(r'(?<![A-Z0-9])MD-[A-Z0-9]{4}-[A-Z0-9]{4}-(\*{1,4})(?![A-Z0-9])',re.I)
 
 def extract_codes(rows):
     found = {}
@@ -41,6 +42,25 @@ def caption_cases(text, count):
     if len(matches)!=count or [int(n) for n,_ in matches]!=list(range(1,count+1)):
         return []
     return [name.strip().strip('«»"') for _,name in matches]
+
+def masked_codes_from_caption(text):
+    return list(dict.fromkeys(m.group().upper() for m in MASKED_CODE.finditer(text or '')))
+
+def linked_case_names(text, labels, count):
+    """Case link labels in visible caption order, paired to masked codes."""
+    entries=[]
+    for url,label in (labels or {}).items():
+        try:parts=urlsplit(url)
+        except ValueError:continue
+        if (parts.scheme not in ('http','https') or (parts.hostname or '').lower() not in ('magic-drop.win','www.magic-drop.win')
+                or not parts.path.lower().startswith('/case/')):continue
+        pos=(text or '').casefold().find(str(label).casefold())
+        if pos>=0:entries.append((pos,str(label).strip()))
+    entries.sort(key=lambda item:item[0])
+    names=[]
+    for _,name in entries:
+        if name not in names:names.append(name)
+    return names if len(names)==count else []
 
 def case_links_from_labels(names, labels):
     """Match caption case names to Telegram text-link entities safely."""
@@ -116,7 +136,7 @@ class PhotoPromos:
             except Exception as exc:
                 log.warning('Photo OCR recovery channel=%s reason=%s', username, type(exc).__name__)
 
-    async def recognize(self, photo):
+    async def recognize(self, photo, masked_codes=None, case_names=None):
         with tempfile.TemporaryDirectory(prefix='halyava-ocr-') as directory:
             path=Path(directory)/'photo.jpg'
             await asyncio.wait_for(self.client.download_media(photo,file=str(path)),30)
@@ -124,7 +144,9 @@ class PhotoPromos:
                 raise ValueError('Image missing or too large')
             env=os.environ.copy()
             env.update(OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1')
-            process=await asyncio.create_subprocess_exec(sys.executable,str(Path(__file__).resolve()),str(path),stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,env=env)
+            args=[sys.executable,str(Path(__file__).resolve()),str(path)]
+            if masked_codes:args.extend((json.dumps(masked_codes),json.dumps(case_names or [],ensure_ascii=False)))
+            process=await asyncio.create_subprocess_exec(*args,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,env=env)
             try:
                 output,_=await asyncio.wait_for(process.communicate(),90)
                 if process.returncode:raise RuntimeError('OCR subprocess failed')
@@ -176,8 +198,13 @@ class PhotoPromos:
             self.status['ocr']='processing';start=time.monotonic()
             codes=[]
             try:
-                for photo in photos:
-                    codes.extend(await self.recognize(photo))
+                masked=masked_codes_from_caption(caption) if len(photos)==1 else []
+                linked_names=linked_case_names(caption,case_labels,len(masked)) if masked else []
+                if masked and linked_names:
+                    codes=await self.recognize(photos[0],masked,linked_names)
+                else:
+                    for photo in photos:
+                        codes.extend(await self.recognize(photo))
                 names=caption_cases(caption,len(codes)) if len(photos)==1 else []
                 if names:
                     codes=[dict(item,case=name) if isinstance(item,dict) else {'code':item,'case':name} for item,name in zip(codes,names)]
@@ -265,8 +292,15 @@ def make_engine():
 def main():
     # Cloud preprocessing stays in a disposable child, isolated from the bot.
     fallback_reason = ''
+    masked_codes=json.loads(sys.argv[2]) if len(sys.argv)>2 else []
+    case_names=json.loads(sys.argv[3]) if len(sys.argv)>3 else []
     if os.getenv('GROQ_API_KEY'):
         try:
+            if masked_codes:
+                from cloud_ocr import recognize_masked
+                codes=recognize_masked(sys.argv[1],os.environ['GROQ_API_KEY'],masked_codes,case_names)
+                print(json.dumps({'codes':codes,'backend':'groq-masked-suffix'}))
+                return
             from cloud_ocr import recognize
             codes=recognize(sys.argv[1],os.environ['GROQ_API_KEY'])
             print(json.dumps({'codes':codes,'backend':'groq-crops'}))

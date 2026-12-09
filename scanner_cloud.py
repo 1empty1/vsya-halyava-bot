@@ -13,6 +13,7 @@ from telethon import TelegramClient, events
 from telethon.network.connection import ConnectionTcpMTProxyRandomizedIntermediate
 import os
 from telegram_runtime import ChatResolver, TimedTelegramClient, supervise_telegram, setup_timing_log, event_age, telegram_status
+from promo_hints import resolve_masked_promo
 APP_DIR = os.getenv('SCANNER_DATA_DIR', '/tmp/halyava')
 DB_PATH = os.path.join(APP_DIR, 'scanner.sqlite3')
 PROMO_PATTERN = re.compile('MD-[A-Z0-9\\*?]{4}-[A-Z0-9\\*?]{4}(?:-[A-Z0-9\\*?]{0,4})?', re.IGNORECASE)
@@ -478,6 +479,9 @@ def decrypt_jabka_code(text, code):
     """
     if '*' not in code and '?' not in code and ('_' not in code):
         return code
+    resolved = resolve_masked_promo(text, code)
+    if resolved != code:
+        return resolved
     line, in_comments = _hint_line_for(text, code)
     if line is None or in_comments:
         return code
