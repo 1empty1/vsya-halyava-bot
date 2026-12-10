@@ -43,6 +43,12 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
         finally:
             db.close()
 
+    def scanner_logs(self):
+        messages = []
+        while not self.scanner.msg_queue.empty():
+            messages.append(self.scanner.msg_queue.get_nowait())
+        return messages
+
     async def consume(self, reader):
         task = asyncio.create_task(reader.consume())
         try:
@@ -80,6 +86,31 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
         await self.scanner.event_message(event)
         self.assertEqual(len(self.scanner.tg_client.send_message.await_args_list), 1)
 
+    async def test_twitch_candidate_and_telegram_delivery_are_logged_without_raw_code(self):
+        await self.scanner.event_message(self.event())
+        logs = '\n'.join(self.scanner_logs())
+        self.assertIn('[TWITCH PROMO] candidate channel=xal9va_ot_pozitiva', logs)
+        self.assertIn('matched=1 new=1 duplicate=0', logs)
+        self.assertIn('[TWITCH PROMO] delivered channel=xal9va_ot_pozitiva telegram_message_id=77', logs)
+        diagnostic_logs = '\n'.join(line for line in logs.splitlines() if line.startswith('[TWITCH PROMO]'))
+        self.assertNotIn('MD-T9TE-WZD4-AH5V', diagnostic_logs)
+
+    async def test_duplicate_twitch_candidate_is_logged_as_already_seen(self):
+        event = self.event()
+        await self.scanner.event_message(event)
+        self.scanner_logs()
+        await self.scanner.event_message(event)
+        logs = '\n'.join(self.scanner_logs())
+        self.assertIn('matched=1 new=0 duplicate=1', logs)
+
+    async def test_malformed_promo_like_chat_message_is_logged_for_review(self):
+        await self.scanner.event_message(self.event(code='MD-T9TE-WZD4-AH5'))
+        logs = '\n'.join(self.scanner_logs())
+        self.assertIn('[TWITCH CANDIDATE REVIEW] channel=xal9va_ot_pozitiva', logs)
+        self.assertIn('MD-T9TE-WZD4-AH5', logs)
+        self.assertEqual(self.scanner.tg_client.send_message.await_count, 0)
+        self.assertEqual(self.rows(), [])
+
     async def test_code_is_not_recorded_before_telegram_confirms_delivery(self):
         records_at_send = []
 
@@ -108,6 +139,7 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
             await self.scanner.event_message(event)
         self.assertEqual(attempts, [[], []])
         self.assertEqual(self.rows(), [('MD-T9TE-WZD4-AH5V', 'xal9va_ot_pozitiva', 'TWITCH')])
+        self.assertIn('OSError: connection reset', '\n'.join(self.scanner_logs()))
 
     async def test_transient_send_failure_retries_original_promo(self):
         attempts = []

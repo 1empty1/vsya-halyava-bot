@@ -3,6 +3,7 @@ from telethon.sessions import StringSession
 from types import SimpleNamespace
 notification = SimpleNamespace(notify=lambda **kwargs: None)
 import asyncio
+import hashlib
 import re
 import time
 import sqlite3
@@ -16,7 +17,7 @@ from telegram_runtime import ChatResolver, TimedTelegramClient, supervise_telegr
 from promo_hints import resolve_masked_promo
 APP_DIR = os.getenv('SCANNER_DATA_DIR', '/tmp/halyava')
 DB_PATH = os.path.join(APP_DIR, 'scanner.sqlite3')
-PROMO_PATTERN = re.compile('MD-[A-Z0-9\\*?]{4}-[A-Z0-9\\*?]{4}(?:-[A-Z0-9\\*?]{0,4})?', re.IGNORECASE)
+PROMO_PATTERN = re.compile('MD-[A-Z0-9\\*?]{4}-[A-Z0-9\\*?]{4}(?:-[A-Z0-9\\*?]{4})?(?!-[A-Z0-9\\*?])', re.IGNORECASE)
 
 
 async def supervise_platform(name, platform, msg_queue):
@@ -1060,9 +1061,15 @@ class TwitchScanner(commands.Bot):
             return
         text = message.content
         channel = message.channel.name
+        author = getattr(getattr(message, 'author', None), 'name', channel)
         md_matches = [m.group().upper() for m in PROMO_PATTERN.finditer(text)]
         other_codes = []
         matches = md_matches + other_codes
+        if not matches and re.search(r'\b(?:MD\s*[-:–—]|промо.?код|промик|promo(?:code)?|code)\b', text, re.IGNORECASE):
+            preview = ' '.join(text.split())[:180]
+            self.msg_queue.put(
+                f'[TWITCH CANDIDATE REVIEW] channel={channel} author={author} '
+                f'reason=no_code_pattern_match text={preview}\n')
         raffles_upgrader_matches = RAFFLES_UPGRADER_PATTERN.findall(text)
         raffles_upgrader_username = RAFFLES_UPGRADER_USERNAME_PATTERN.findall(text)
         raffles_caser_matches = RAFFLES_CASER_PATTERN.findall(text)
@@ -1147,12 +1154,22 @@ class TwitchScanner(commands.Bot):
                     decrypted = decrypt_jabka_code(text, code)
                     decrypted_codes[code] = decrypted
             new_codes = []
+            duplicate_codes = []
+            unresolved_codes = []
             for code in matches:
                 if ('?' in code or '*' in code) and code == decrypted_codes.get(code, code):
+                    unresolved_codes.append(code)
                     continue
                 decrypted = decrypted_codes.get(code, code)
                 if code not in SEEN_PROMOS and decrypted not in SEEN_PROMOS:
                     new_codes.append(code)
+                else:
+                    duplicate_codes.append(code)
+            fingerprints = ','.join(hashlib.sha256(code.encode()).hexdigest()[:10] for code in matches)
+            self.msg_queue.put(
+                f'[TWITCH PROMO] candidate channel={channel} author={author} '
+                f'matched={len(matches)} new={len(new_codes)} duplicate={len(duplicate_codes)} '
+                f'unresolved={len(unresolved_codes)} fingerprints={fingerprints or "-"}\n')
             if not new_codes:
                 return
             case_links = [m.group() for m in LINK_PATTERN.finditer(text)]
@@ -1175,10 +1192,13 @@ class TwitchScanner(commands.Bot):
                     site_info += ' (https://dast.skin)'
                 self.msg_queue.put(f"🔥 [TWITCH | {timestamp}] АЛЕРТ: {channel.upper()}\n{site_info}\n💬 Код: {code_display}{link_text}\n{'-' * 60}\n")
             notify_promo('TWITCH', channel, new_codes)
+            if not self.tg_client or not TG_FORWARD_GROUP:
+                reason = 'telegram_client_missing' if not self.tg_client else 'forward_group_missing'
+                self.msg_queue.put(f'[TWITCH PROMO] delivery_blocked channel={channel} reason={reason}\n')
+                return
             if self.tg_client and TG_FORWARD_GROUP:
                 codes_formatted = '\n'.join([f'🔑 `{c}`' for c in new_codes])
                 current_month = time.strftime('%Y-%m')
-                author = getattr(getattr(message, 'author', None), 'name', channel)
                 site_header = ''
                 has_dast = any((len(c) == 9 and (not c.startswith('MD-')) for c in new_codes))
                 if has_dast:
@@ -1187,14 +1207,19 @@ class TwitchScanner(commands.Bot):
                 retry_delay = 1
                 while True:
                     try:
-                        await self.tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
+                        result = await self.tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
+                        self.msg_queue.put(
+                            f'[TWITCH PROMO] delivered channel={channel} '
+                            f'telegram_message_id={getattr(result, "id", "unknown")} '
+                            f'fingerprints={fingerprints}\n')
                         break
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
                         self.msg_queue.put(
                             f'[ОШИБКА ПЕРЕСЫЛКИ TWITCH] channel={channel} '
-                            f'{type(exc).__name__}; повтор через {retry_delay} сек.\n')
+                            f'{type(exc).__name__}: {str(exc)[:200]}; '
+                            f'fingerprints={fingerprints}; повтор через {retry_delay} сек.\n')
                         await asyncio.sleep(retry_delay)
                         retry_delay = min(retry_delay * 2, 60)
             for code in new_codes:

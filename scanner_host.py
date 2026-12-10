@@ -13,7 +13,13 @@ class StatusQueue:
         self.status = status
 
     def put(self, text):
-        if '[TG STATE]' in text:
+        if '[TWITCH PROMO]' in text:
+            log.info('%s', text.strip())
+        elif '[TWITCH CANDIDATE REVIEW]' in text:
+            log.info('%s', text.strip())
+        elif '[TWITCH HEALTH]' in text or '[TWITCH CONNECTION]' in text:
+            log.info('%s', text.strip())
+        elif '[TG STATE]' in text:
             self.status['telegram'] = 'online' if 'ONLINE' in text else 'reconnecting' if 'RECONNECT' in text else 'unauthorized'
             log.info('Scanner Telegram: %s', self.status['telegram'])
         elif '[TWITCH] IRC' in text:

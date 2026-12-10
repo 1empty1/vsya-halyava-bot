@@ -46,6 +46,8 @@ class Reader:
         self.status.update(twitch_channels=len(self.joined), twitch_pending=len(self.pending),
                            twitch_total=len(self.scanner.all_channels), twitch_limit=MAX_CHANNELS,
                            twitch_unmonitored=len(set(self.scanner.all_channels)-self.joined),
+                           twitch_joined_channels=sorted(self.joined),
+                           twitch_pending_channels=sorted(self.pending),
                            twitch_policy='live-first; remaining slots rotate every 5 minutes')
 
     def limit_reached(self, channel):
@@ -80,6 +82,7 @@ class Reader:
         self.status['twitch_last_message_at'] = int(time.time())
         self.status['twitch_messages_received'] = self.status.get('twitch_messages_received', 0) + 1
         self.queue.put_nowait((channel, text, author))
+        self.status['twitch_message_queue_depth'] = self.queue.qsize()
 
     async def live_channels(self, session):
         live = set()
@@ -112,6 +115,7 @@ class Reader:
                     self.scanner.refresh_sources()
                 live = await self.live_channels(session)
                 self.status['twitch_live_total'] = len(live)
+                self.status['twitch_live_channels'] = sorted(live)
                 target = set(choose_channels(set(self.scanner.all_channels)-self.unavailable,live,self.turn))
                 self.status['twitch_unavailable'] = sorted(self.unavailable)
                 self.turn += 1
@@ -136,6 +140,17 @@ class Reader:
                     self.status['twitch_last_unconfirmed'] = sorted(self.pending)
                     self.pending.clear()
                 self.report()
+                missing_live = sorted(live - self.joined)
+                self.status['twitch_live_joined'] = len(live) - len(missing_live)
+                self.status['twitch_live_unmonitored'] = len(missing_live)
+                status_queue = getattr(self.scanner, 'msg_queue', None)
+                if status_queue:
+                    missing = ','.join(missing_live[:10]) or '-'
+                    status_queue.put(
+                        f'[TWITCH HEALTH] live={len(live)} live_joined={len(live) - len(missing_live)} '
+                        f'live_unmonitored={len(missing_live)} joined={len(self.joined)} '
+                        f'pending={len(self.pending)} max={MAX_CHANNELS} '
+                        f'missing_live_channels={missing}\n')
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -146,6 +161,8 @@ class Reader:
     async def consume(self):
         while True:
             item = await self.queue.get()
+            channel = 'unknown'
+            author = 'unknown'
             try:
                 channel, text = item[:2]
                 author = item[2] if len(item) > 2 else channel
@@ -154,9 +171,14 @@ class Reader:
                                         author=SimpleNamespace(name=author))
                 await self.scanner.event_message(event)
             except Exception as exc:
-                log.warning('Twitch message handler: %s',type(exc).__name__)
+                error = f'{type(exc).__name__}: {str(exc)[:200]}'
+                log.warning('Twitch message handler channel=%s author=%s error=%s', channel, author, error)
+                queue = getattr(self.scanner, 'msg_queue', None)
+                if queue:
+                    queue.put(f'[ОШИБКА TWITCH MESSAGE] channel={channel} author={author} {error}\n')
             finally:
                 self.queue.task_done()
+                self.status['twitch_message_queue_depth'] = self.queue.qsize()
 
     async def run(self):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
@@ -186,6 +208,9 @@ class Reader:
                                         await ws.send_str('PONG :'+tail+'\r\n')
                                     elif command=='001':
                                         self.status['twitch']='joining';self.ready.set()
+                                        status_queue = getattr(self.scanner, 'msg_queue', None)
+                                        if status_queue:
+                                            status_queue.put(f'[TWITCH CONNECTION] IRC authenticated nick={self.nick}\n')
                                     elif command in ('JOIN','PART') and prefix.split('!')[0].lower()==self.nick:
                                         channel=(args[0] if args else tail).lstrip('#').lower()
                                         self.pending.discard(channel)

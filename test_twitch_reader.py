@@ -39,8 +39,14 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
   r=self.reader();r.limit_reached('a');r.join_confirmed('a')
   self.assertEqual(r.status['twitch'],'connected')
   self.assertEqual(r.status['twitch_channels'],1)
+  self.assertEqual(r.status['twitch_joined_channels'],['a'])
   self.assertNotIn('twitch_last_notice',r.status)
   self.assertNotIn('twitch_retry_at',r.status)
+
+ def test_join_report_exposes_channel_names_and_pending_count(self):
+  r=self.reader();r.joined.add('a');r.pending.add('b');r.report()
+  self.assertEqual(r.status['twitch_joined_channels'],['a'])
+  self.assertEqual(r.status['twitch_pending_channels'],['b'])
 
  async def test_consume_preserves_irc_author_for_promo_delivery(self):
   from twitch_reader import Reader
@@ -59,3 +65,4 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
   task.cancel()
   await asyncio.gather(task, return_exceptions=True)
   self.assertEqual(received[0].author.name, 'streamer')
+  self.assertEqual(reader.status['twitch_message_queue_depth'], 0)
