@@ -35,7 +35,7 @@ class StatusQueue:
             if text.startswith('[ОШИБКА ПЕРЕСЫЛКИ TWITCH]'):
                 log.warning('Twitch promo delivery retry: %s', text.split(']', 1)[-1].strip())
             else:
-                log.warning('Scanner reported an error; check source connectivity')
+                log.warning('Scanner error: %s', text.strip())
 
 async def start(app):
     from web import Checkpoints

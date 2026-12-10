@@ -18,6 +18,23 @@ APP_DIR = os.getenv('SCANNER_DATA_DIR', '/tmp/halyava')
 DB_PATH = os.path.join(APP_DIR, 'scanner.sqlite3')
 PROMO_PATTERN = re.compile('MD-[A-Z0-9\\*?]{4}-[A-Z0-9\\*?]{4}(?:-[A-Z0-9\\*?]{0,4})?', re.IGNORECASE)
 
+
+async def supervise_platform(name, platform, msg_queue):
+    """Keep an individual long-running source scanner alive after failures."""
+    retry_delay = 5
+    while True:
+        try:
+            await platform()
+            msg_queue.put(f'[ОШИБКА {name}] Сканер завершился; повторный запуск через {retry_delay} сек.\n')
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            msg_queue.put(
+                f'[ОШИБКА {name}] {type(exc).__name__}: {exc}; '
+                f'повторный запуск через {retry_delay} сек.\n')
+        await asyncio.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, 60)
+
 def strip_markdown(text):
     """Убирает markdown-разметку, СОХРАНЯЯ одиночную '*' внутри кодов.
 
@@ -1568,13 +1585,6 @@ async def start_scanners(msg_queue, runtime=None):
                         msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ]: {e}\n')
     tg_client.add_event_handler(tg_handler, events.MessageEdited())
 
-    async def run_platform(name, coroutine):
-        try:
-            await coroutine
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            msg_queue.put(f'[ОШИБКА {name}] {type(exc).__name__}: {exc}\n')
     def ocr_source_enabled(entity):
         keys = set()
         for source in get_channels('TELEGRAM'):
@@ -1587,7 +1597,7 @@ async def start_scanners(msg_queue, runtime=None):
             await asyncio.sleep(1)
         await photo_promos.recover(ocr_source_enabled)
 
-    tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(run_platform('TWITCH', run_twitch_reader(twitch_bot))), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(run_platform('VK', vk_scanner(msg_queue, tg_client)))]
+    tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(supervise_platform('TWITCH', lambda: run_twitch_reader(twitch_bot), msg_queue)), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(supervise_platform('VK', lambda: vk_scanner(msg_queue, tg_client), msg_queue))]
     try:
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:

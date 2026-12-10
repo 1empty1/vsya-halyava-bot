@@ -125,6 +125,30 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts), 2)
         self.assertEqual(self.rows(), [('MD-V3O5-2J34-ZJVW', 'bandurka', 'TWITCH')])
 
+    async def test_platform_supervisor_restarts_failed_scanner_and_keeps_error_detail(self):
+        attempts = 0
+        restarted = asyncio.Event()
+        messages = Queue()
+
+        async def platform():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError('temporary IRC failure')
+            restarted.set()
+            await asyncio.Future()
+
+        with patch.object(self.module.asyncio, 'sleep', new=AsyncMock()):
+            task = asyncio.create_task(
+                self.module.supervise_platform('TWITCH', platform, messages))
+            try:
+                await asyncio.wait_for(restarted.wait(), 1)
+                self.assertEqual(attempts, 2)
+                self.assertIn('RuntimeError: temporary IRC failure', messages.get_nowait())
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
 
 if __name__ == '__main__':
     unittest.main()
