@@ -15,6 +15,7 @@ from telethon.network.connection import ConnectionTcpMTProxyRandomizedIntermedia
 import os
 from telegram_runtime import ChatResolver, TimedTelegramClient, supervise_telegram, setup_timing_log, event_age, telegram_status
 from promo_hints import resolve_masked_promo
+from cs2gold_monitor import CS2GoldRaffleMonitor, fetch_cs2gold_raffle
 APP_DIR = os.getenv('SCANNER_DATA_DIR', '/tmp/halyava')
 DB_PATH = os.path.join(APP_DIR, 'scanner.sqlite3')
 PROMO_PATTERN = re.compile('MD-[A-Z0-9\\*?]{4}-[A-Z0-9\\*?]{4}(?:-[A-Z0-9\\*?]{4})?(?!-[A-Z0-9\\*?])', re.IGNORECASE)
@@ -1623,6 +1624,18 @@ async def start_scanners(msg_queue, runtime=None):
         await photo_promos.recover(ocr_source_enabled)
 
     tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(supervise_platform('TWITCH', lambda: run_twitch_reader(twitch_bot), msg_queue)), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(supervise_platform('VK', lambda: vk_scanner(msg_queue, tg_client), msg_queue))]
+    if runtime is not None and runtime.get('session') is not None:
+        async def send_cs2gold_notification(message):
+            await tg_client.send_message(TG_FORWARD_GROUP, message, link_preview=False)
+
+        raffle_monitor = CS2GoldRaffleMonitor(
+            DB_PATH,
+            lambda raffle_id: fetch_cs2gold_raffle(runtime['session'], raffle_id),
+            send_cs2gold_notification,
+            persist_state=save_giveaways,
+        )
+        tasks.append(asyncio.create_task(
+            raffle_monitor.run(), name='cs2gold-raffle-monitor'))
     try:
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:
