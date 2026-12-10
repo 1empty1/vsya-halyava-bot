@@ -8,15 +8,17 @@ import aiohttp
 log = logging.getLogger('twitch-reader')
 MAX_CHANNELS = 90
 
-def choose_channels(channels, live, turn, limit=MAX_CHANNELS):
-    live = sorted(set(channels) & set(live))
-    offline = sorted(set(channels)-set(live))
+def choose_channels(channels, live, turn, limit=MAX_CHANNELS, priority=()):
+    channels = set(channels)
+    priority = [name for name in priority if name in channels]
+    live = sorted((channels & set(live)) - set(priority))
+    offline = sorted(channels - set(live) - set(priority))
     def rotate(items):
         if not items:
             return []
         offset = (turn*limit) % len(items)
         return items[offset:]+items[:offset]
-    return (rotate(live)+rotate(offline))[:limit]
+    return (priority+rotate(live)+rotate(offline))[:limit]
 
 def parse_line(line):
     if line.startswith('@'):
@@ -29,9 +31,11 @@ def parse_line(line):
     return prefix, parts[0] if parts else '', parts[1:], tail
 
 class Reader:
-    def __init__(self, scanner, token, status):
+    def __init__(self, scanner, token, status, priority_channels=()):
         self.scanner, self.token, self.status = scanner, token, status
         self.scanner.all_channels = sorted({n.strip().lower().lstrip('#') for n in scanner.all_channels})
+        self.priority_channels = tuple(dict.fromkeys(
+            n.strip().lower().lstrip('#') for n in priority_channels if n.strip()))
         self.unavailable = set()
         self.joined, self.pending = set(), set()
         self.nick = None
@@ -116,7 +120,9 @@ class Reader:
                 live = await self.live_channels(session)
                 self.status['twitch_live_total'] = len(live)
                 self.status['twitch_live_channels'] = sorted(live)
-                target = set(choose_channels(set(self.scanner.all_channels)-self.unavailable,live,self.turn))
+                target = set(choose_channels(
+                    set(self.scanner.all_channels)-self.unavailable, live, self.turn,
+                    priority=self.priority_channels))
                 self.status['twitch_unavailable'] = sorted(self.unavailable)
                 self.turn += 1
                 for channel in sorted(self.joined-target):
@@ -126,7 +132,9 @@ class Reader:
                     if not self.joined-target:
                         break
                     await asyncio.sleep(1)
-                for channel in sorted(target-self.joined, key=lambda name: (name not in live, name)):
+                for channel in sorted(
+                    target-self.joined,
+                    key=lambda name: (name not in self.priority_channels, name not in live, name)):
                     if len(self.joined|self.pending)>=MAX_CHANNELS:
                         break
                     if time.time()<self.blocked_until:

@@ -9,6 +9,13 @@ class ReaderTests(unittest.TestCase):
   names=['ch'+str(i) for i in range(273)];self.assertNotEqual(choose_channels(names,[],0),choose_channels(names,[],1))
  def test_live_overflow(self):
   names=['ch'+str(i) for i in range(273)];self.assertEqual(len(choose_channels(names,names,1)),90)
+ def test_priority_channel_is_first_and_live_channels_stay_covered(self):
+  names=['neclar1s1337']+['ch'+str(i) for i in range(100)]
+  live=set(names[1:39])
+  chosen=choose_channels(names,live,0,priority=['neclar1s1337'])
+  self.assertEqual(chosen[0],'neclar1s1337')
+  self.assertTrue(live.issubset(chosen))
+  self.assertEqual(len(chosen),90)
  def test_join_ack(self):
   self.assertEqual(parse_line(':me!me@me.tmi.twitch.tv JOIN #offline'),('me!me@me.tmi.twitch.tv','JOIN',['#offline'],''))
  def test_message(self):

@@ -1632,4 +1632,6 @@ async def start_scanners(msg_queue, runtime=None):
 
 async def run_twitch_reader(scanner):
     from twitch_reader import Reader
-    await Reader(scanner, TWITCH_TOKEN, scanner.msg_queue.status).run()
+    await Reader(
+        scanner, TWITCH_TOKEN, scanner.msg_queue.status,
+        priority_channels=('neclar1s1337',)).run()
