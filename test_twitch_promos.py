@@ -1,0 +1,130 @@
+import asyncio
+import importlib.util
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from twitch_reader import Reader, parse_line
+
+
+class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        spec = importlib.util.spec_from_file_location(
+            'twitch_scanner_test', Path(__file__).with_name('scanner_cloud.py'))
+        self.module = importlib.util.module_from_spec(spec)
+        environment = dict(TWITCH_TOKEN='oauth:test', TG_API_ID='1',
+                           TG_API_HASH='test', TG_FORWARD_GROUP='-1001234', VK_TOKEN='test')
+        with patch.dict(os.environ, environment):
+            spec.loader.exec_module(self.module)
+        self.module.DB_PATH = str(Path(self.tmp.name) / 'scanner.db')
+        self.module.SEEN_PROMOS = set()
+        self.module.init_db()
+        self.scanner = self.module.TwitchScanner(Queue())
+        self.scanner.tg_client = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(id=77)))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def event(self, code='MD-T9TE-WZD4-AH5V', channel='xal9va_ot_pozitiva', author='streamer'):
+        return SimpleNamespace(echo=False, content=code,
+                               channel=SimpleNamespace(name=channel),
+                               author=SimpleNamespace(name=author))
+
+    def rows(self):
+        db = sqlite3.connect(self.module.DB_PATH)
+        try:
+            return db.execute('SELECT code,channel,platform FROM promos ORDER BY id').fetchall()
+        finally:
+            db.close()
+
+    async def consume(self, reader):
+        task = asyncio.create_task(reader.consume())
+        try:
+            await asyncio.wait_for(reader.queue.join(), 2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_reported_codes_survive_the_irc_to_telegram_route(self):
+        reader = Reader(self.scanner, 'test', {})
+        fixtures = [
+            ('xal9va_ot_pozitiva', 'streamer', 'MD-T9TE-WZD4-AH5V'),
+            ('bandurka', '777hemarioprime777', 'md-v3o5-2j34-zjvw'),
+        ]
+        for channel, author, code in fixtures:
+            prefix, command, args, text = parse_line(
+                f'@id=example :{author}!{author}@{author}.tmi.twitch.tv PRIVMSG #{channel} :{code}')
+            self.assertEqual(command, 'PRIVMSG')
+            reader.receive_message(prefix, args, text)
+        await self.consume(reader)
+        self.assertEqual(self.rows(), [
+            ('MD-T9TE-WZD4-AH5V', 'xal9va_ot_pozitiva', 'TWITCH'),
+            ('MD-V3O5-2J34-ZJVW', 'bandurka', 'TWITCH'),
+        ])
+        sent = [call.args[1] for call in self.scanner.tg_client.send_message.await_args_list]
+        self.assertIn('`MD-T9TE-WZD4-AH5V`', sent[0])
+        self.assertIn('u=777hemarioprime777', sent[1])
+        self.assertEqual(reader.status['twitch_messages_received'], 2)
+
+    async def test_missing_author_still_publishes_and_success_is_deduplicated(self):
+        event = self.event()
+        await self.scanner.event_message(event)
+        self.assertEqual(len(self.scanner.tg_client.send_message.await_args_list), 1)
+        self.assertEqual(self.rows(), [('MD-T9TE-WZD4-AH5V', 'xal9va_ot_pozitiva', 'TWITCH')])
+        await self.scanner.event_message(event)
+        self.assertEqual(len(self.scanner.tg_client.send_message.await_args_list), 1)
+
+    async def test_code_is_not_recorded_before_telegram_confirms_delivery(self):
+        records_at_send = []
+
+        async def send(*args, **kwargs):
+            records_at_send.append(self.rows())
+            return SimpleNamespace(id=77)
+
+        self.scanner.tg_client.send_message = send
+        event = self.event()
+        await self.scanner.event_message(event)
+        self.assertEqual(records_at_send, [[]])
+        self.assertEqual(len(self.rows()), 1)
+
+    async def test_failed_send_retries_and_only_then_records_deduplication(self):
+        attempts = []
+
+        async def send(*args, **kwargs):
+            attempts.append(self.rows())
+            if len(attempts) == 1:
+                raise OSError('connection reset')
+            return SimpleNamespace(id=77)
+
+        self.scanner.tg_client.send_message = send
+        event = self.event()
+        with patch.object(self.module.asyncio, 'sleep', new=AsyncMock()):
+            await self.scanner.event_message(event)
+        self.assertEqual(attempts, [[], []])
+        self.assertEqual(self.rows(), [('MD-T9TE-WZD4-AH5V', 'xal9va_ot_pozitiva', 'TWITCH')])
+
+    async def test_transient_send_failure_retries_original_promo(self):
+        attempts = []
+
+        async def send(*args, **kwargs):
+            attempts.append(args[1])
+            if len(attempts) == 1:
+                raise OSError('connection reset')
+            return SimpleNamespace(id=77)
+
+        self.scanner.tg_client.send_message = send
+        event = self.event(code='md-v3o5-2j34-zjvw', channel='bandurka', author='777hemarioprime777')
+        with patch.object(self.module.asyncio, 'sleep', new=AsyncMock()):
+            await self.scanner.event_message(event)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.rows(), [('MD-V3O5-2J34-ZJVW', 'bandurka', 'TWITCH')])
+
+
+if __name__ == '__main__':
+    unittest.main()

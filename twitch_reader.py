@@ -67,6 +67,20 @@ class Reader:
         self.status.pop('twitch_retry_at', None)
         self.report()
 
+    def receive_message(self, prefix, args, text):
+        """Queue one IRC PRIVMSG together with its author.
+
+        The author is part of the IRC prefix. Keeping it on the queued event
+        prevents the scanner from touching a TwitchIO-only attribute later.
+        """
+        if not args:
+            return
+        channel = args[0].lstrip('#').lower()
+        author = prefix.split('!', 1)[0].lstrip(':') or channel
+        self.status['twitch_last_message_at'] = int(time.time())
+        self.status['twitch_messages_received'] = self.status.get('twitch_messages_received', 0) + 1
+        self.queue.put_nowait((channel, text, author))
+
     async def live_channels(self, session):
         live = set()
         query = 'query($login:String!){user(login:$login){stream{id}}}'
@@ -131,9 +145,14 @@ class Reader:
 
     async def consume(self):
         while True:
-            channel, text = await self.queue.get()
+            item = await self.queue.get()
             try:
-                await self.scanner.event_message(SimpleNamespace(echo=False,content=text,channel=SimpleNamespace(name=channel)))
+                channel, text = item[:2]
+                author = item[2] if len(item) > 2 else channel
+                event = SimpleNamespace(echo=False, content=text,
+                                        channel=SimpleNamespace(name=channel),
+                                        author=SimpleNamespace(name=author))
+                await self.scanner.event_message(event)
             except Exception as exc:
                 log.warning('Twitch message handler: %s',type(exc).__name__)
             finally:
@@ -185,10 +204,7 @@ class Reader:
                                     elif command=='RECONNECT':
                                         await ws.close()
                                     elif command=='PRIVMSG' and args:
-                                        channel=args[0].lstrip('#').lower()
-                                        self.status['twitch_last_message_at']=int(time.time())
-                                        self.status['twitch_messages_received']=self.status.get('twitch_messages_received',0)+1
-                                        self.queue.put_nowait((channel,tail))
+                                        self.receive_message(prefix, args, tail)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:

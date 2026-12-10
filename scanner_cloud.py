@@ -1138,11 +1138,6 @@ class TwitchScanner(commands.Bot):
                     new_codes.append(code)
             if not new_codes:
                 return
-            for code in new_codes:
-                decrypted = decrypted_codes.get(code, code)
-                SEEN_PROMOS.add(decrypted)
-                if decrypted != code:
-                    SEEN_PROMOS.add(code)
             case_links = [m.group() for m in LINK_PATTERN.finditer(text)]
             dast_link = DAST_LINK_PATTERN.search(text)
             link_text = ''
@@ -1158,26 +1153,40 @@ class TwitchScanner(commands.Bot):
                 code_display = code
                 if code in decrypted_codes and decrypted_codes[code] != code:
                     code_display = f'{code} → {decrypted_codes[code]}'
-                save_code = decrypted_codes.get(code, code)
-                save_promo(save_code, channel, 'TWITCH', timestamp)
                 site_info = f'🎯 Сайт: {target_site}'
                 if target_site == 'DAST.SKIN':
                     site_info += ' (https://dast.skin)'
                 self.msg_queue.put(f"🔥 [TWITCH | {timestamp}] АЛЕРТ: {channel.upper()}\n{site_info}\n💬 Код: {code_display}{link_text}\n{'-' * 60}\n")
             notify_promo('TWITCH', channel, new_codes)
             if self.tg_client and TG_FORWARD_GROUP:
-                try:
-                    codes_formatted = '\n'.join([f'🔑 `{c}`' for c in new_codes])
-                    current_month = time.strftime('%Y-%m')
-                    author = message.author.name
-                    site_header = ''
-                    has_dast = any((len(c) == 9 and (not c.startswith('MD-')) for c in new_codes))
-                    if has_dast:
-                        site_header = '🎯 **DAST.SKIN** (https://dast.skin)\n\n'
-                    tg_msg = f'🎮 **TWITCH | {channel.upper()}**\n📺 https://twitch.tv/{channel}\n\n{site_header}{codes_formatted}{link_text}\n\n📝 Оригинал:\n```\n{text}\n```\n🔗 Логи: https://tv.supa.sh/logs?c={channel}&u={author}&d={current_month}'
-                    await self.tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
-                except Exception as e:
-                    self.msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ TWITCH]: {e}\n')
+                codes_formatted = '\n'.join([f'🔑 `{c}`' for c in new_codes])
+                current_month = time.strftime('%Y-%m')
+                author = getattr(getattr(message, 'author', None), 'name', channel)
+                site_header = ''
+                has_dast = any((len(c) == 9 and (not c.startswith('MD-')) for c in new_codes))
+                if has_dast:
+                    site_header = '🎯 **DAST.SKIN** (https://dast.skin)\n\n'
+                tg_msg = f'🎮 **TWITCH | {channel.upper()}**\n📺 https://twitch.tv/{channel}\n\n{site_header}{codes_formatted}{link_text}\n\n📝 Оригинал:\n```\n{text}\n```\n🔗 Логи: https://tv.supa.sh/logs?c={channel}&u={author}&d={current_month}'
+                retry_delay = 1
+                while True:
+                    try:
+                        await self.tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self.msg_queue.put(
+                            f'[ОШИБКА ПЕРЕСЫЛКИ TWITCH] {channel} {new_codes}: '
+                            f'{type(exc).__name__}; повтор через {retry_delay} сек.\n')
+                        await asyncio.sleep(retry_delay)
+                        retry_delay = min(retry_delay * 2, 60)
+            for code in new_codes:
+                decrypted = decrypted_codes.get(code, code)
+                save_code = decrypted
+                save_promo(save_code, channel, 'TWITCH', timestamp)
+                SEEN_PROMOS.add(decrypted)
+                if decrypted != code:
+                    SEEN_PROMOS.add(code)
 
 async def vk_scanner(msg_queue, tg_client):
     msg_queue.put('[VK] Инициализация сканера...\n')

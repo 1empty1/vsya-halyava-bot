@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from twitch_reader import choose_channels,parse_line
 class ReaderTests(unittest.TestCase):
@@ -40,3 +41,21 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(r.status['twitch_channels'],1)
   self.assertNotIn('twitch_last_notice',r.status)
   self.assertNotIn('twitch_retry_at',r.status)
+
+ async def test_consume_preserves_irc_author_for_promo_delivery(self):
+  from twitch_reader import Reader
+  received=[]
+
+  class Scanner:
+   all_channels=['xal9va_ot_pozitiva']
+
+   async def event_message(self, message):
+    received.append(message)
+
+  reader=Reader(Scanner(), 'test', {})
+  task=asyncio.create_task(reader.consume())
+  await reader.queue.put(('xal9va_ot_pozitiva','MD-T9TE-WZD4-AH5V','streamer'))
+  await asyncio.wait_for(reader.queue.join(), 1)
+  task.cancel()
+  await asyncio.gather(task, return_exceptions=True)
+  self.assertEqual(received[0].author.name, 'streamer')
