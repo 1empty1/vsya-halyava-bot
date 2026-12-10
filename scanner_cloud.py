@@ -1176,7 +1176,7 @@ class TwitchScanner(commands.Bot):
                         raise
                     except Exception as exc:
                         self.msg_queue.put(
-                            f'[ОШИБКА ПЕРЕСЫЛКИ TWITCH] {channel} {new_codes}: '
+                            f'[ОШИБКА ПЕРЕСЫЛКИ TWITCH] channel={channel} '
                             f'{type(exc).__name__}; повтор через {retry_delay} сек.\n')
                         await asyncio.sleep(retry_delay)
                         retry_delay = min(retry_delay * 2, 60)

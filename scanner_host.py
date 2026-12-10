@@ -32,7 +32,10 @@ class StatusQueue:
             self.status['vk'] = 'starting'
         elif '[ОШИБКА' in text or 'ОШИБКА]' in text:
             self.status['last_error_at'] = int(time.time())
-            log.warning('Scanner reported an error; check source connectivity')
+            if text.startswith('[ОШИБКА ПЕРЕСЫЛКИ TWITCH]'):
+                log.warning('Twitch promo delivery retry: %s', text.split(']', 1)[-1].strip())
+            else:
+                log.warning('Scanner reported an error; check source connectivity')
 
 async def start(app):
     from web import Checkpoints
