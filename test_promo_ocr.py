@@ -1,7 +1,44 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
+from promo_ocr import OCRWorker
+
+
+def fake_worker(*responses):
+    process = MagicMock(returncode=None)
+    process.stdin.drain = AsyncMock()
+    process.stdout.readline = AsyncMock(side_effect=responses)
+    process.wait = AsyncMock()
+    return process
+
+
+class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_crash_retry_reuse_and_local_recycle(self):
+        crashed = fake_worker(b'')
+        warm = fake_worker(b'{"backend":"groq-crops","codes":[]}', b'{"backend":"local","codes":[]}')
+        replacement = fake_worker()
+        worker = OCRWorker()
+        with patch('asyncio.create_subprocess_exec', side_effect=[crashed, warm, replacement]) as spawn:
+            await worker.request('one.jpg')
+            self.assertIs(worker.process, warm)
+            crashed.wait.assert_awaited_once()
+            await worker.request('two.jpg')
+            self.assertEqual(warm.stdin.write.call_count, 2)
+            warm.wait.assert_awaited_once()
+            self.assertIs(worker.process, replacement)
+            await worker.close()
+            self.assertEqual(spawn.await_count, 3)
+            replacement.wait.assert_awaited_once()
+
+    async def test_cancel_discards_partial_reply(self):
+        worker = OCRWorker()
+        process = fake_worker(asyncio.CancelledError())
+        worker.process = process
+        with self.assertRaises(asyncio.CancelledError):
+            await worker.request('cancelled.jpg')
+        process.wait.assert_awaited_once()
+        self.assertIsNone(worker.process)
 from promo_ocr import extract_codes, photos_for_message, PhotoPromos, caption_cases, case_links_from_labels, text_link_labels, masked_codes_from_caption, linked_case_names, OCR_CHANNELS
 
 class OCRTests(unittest.IsolatedAsyncioTestCase):

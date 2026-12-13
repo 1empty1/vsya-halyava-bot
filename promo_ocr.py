@@ -1,4 +1,4 @@
-"""Bounded photo OCR queue; heavy inference runs in a disposable subprocess."""
+"""Bounded photo OCR queue; reuse cloud imports and recycle after local inference."""
 import html
 import asyncio
 import json
@@ -97,8 +97,66 @@ def text_link_labels(message):
     return result
 
 
+class OCRWorker:
+    """One request at a time so local fallback never overlaps another model."""
+    def __init__(self):
+        self.process = None
+        self.lock = asyncio.Lock()
+
+    async def start(self):
+        if self.process is not None and self.process.returncode is None:
+            return
+        env = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
+        self.process = await asyncio.create_subprocess_exec(
+            sys.executable, str(Path(__file__).resolve()), '--worker',
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
+
+    async def close(self):
+        process, self.process = self.process, None
+        if process is not None:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
+
+    async def request(self, path, masked_codes=(), case_names=()):
+        payload = json.dumps([str(path), masked_codes, case_names]).encode() + b'\n'
+        async with self.lock:
+            for attempt in range(2):
+                await self.start()
+                try:
+                    async with asyncio.timeout(90):
+                        self.process.stdin.write(payload)
+                        await self.process.stdin.drain()
+                        line = await self.process.stdout.readline()
+                        if not line:
+                            raise BrokenPipeError('OCR worker exited')
+                        result = json.loads(line)
+                except (ConnectionError, json.JSONDecodeError):
+                    await self.close()
+                    if attempt:
+                        raise
+                    continue
+                except BaseException:
+                    await self.close()
+                    raise
+                if result.get('error'):
+                    await self.close()
+                    raise RuntimeError('OCR failed: ' + result['error'])
+                if result['backend'] == 'local' or result.get('peak_rss_mb', 0) > 180:
+                    await self.close()
+                    try:
+                        await self.start()
+                    except OSError:
+                        log.warning('OCR preloading deferred')
+                return result
+
+
 class PhotoPromos:
-    def __init__(self, client, destination, seen, save_promo, status):
+    def __init__(self, client, destination, seen, save_promo, status, worker=None):
+        self.worker = worker or OCRWorker()
         self.client,self.destination,self.seen,self.save_promo,self.status=client,destination,seen,save_promo,status
         self.queue=asyncio.Queue(maxsize=20)
         self.accepted=OrderedDict()
@@ -146,27 +204,14 @@ class PhotoPromos:
             download_seconds = time.monotonic() - started
             if not path.exists() or path.stat().st_size>12*1024*1024:
                 raise ValueError('Image missing or too large')
-            env=os.environ.copy()
-            env.update(OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1')
-            args=[sys.executable,str(Path(__file__).resolve()),str(path)]
-            if masked_codes or caption_names:
-                args.extend((json.dumps(masked_codes or []),json.dumps(case_names or caption_names or [],ensure_ascii=False)))
             started = time.monotonic()
-            process=await asyncio.create_subprocess_exec(*args,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,env=env)
-            try:
-                output,_=await asyncio.wait_for(process.communicate(),90)
-                if process.returncode:raise RuntimeError('OCR subprocess failed')
-                result=json.loads(output)
-                log.info('Photo OCR child chat=%s post=%s backend=%s download=%.3fs child=%.3fs stages=%s fallback=%s peak_rss_mb=%s',
-                         *post, result.get('backend', 'local'), download_seconds, time.monotonic() - started,
-                         result.get('timings', {}), result.get('fallback_reason', ''), result.get('peak_rss_mb', 'unknown'))
-                self.status['ocr_backend']=result.get('backend','local')
-                self.status['ocr_fallback_reason']=result.get('fallback_reason','')
-                return result['codes']
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.communicate()
+            result = await self.worker.request(path, masked_codes or [], case_names or caption_names or [])
+            log.info('Photo OCR child chat=%s post=%s backend=%s download=%.3fs child=%.3fs stages=%s fallback=%s peak_rss_mb=%s',
+                     *post, result.get('backend', 'local'), download_seconds, time.monotonic() - started,
+                     result.get('timings', {}), result.get('fallback_reason', ''), result.get('peak_rss_mb', 'unknown'))
+            self.status['ocr_backend']=result.get('backend','local')
+            self.status['ocr_fallback_reason']=result.get('fallback_reason','')
+            return result['codes']
 
     async def publish(self,codes,post_id,username,title,chat_id=None,photos=None):
         records={c['code']:c.get('case','') for c in codes if isinstance(c,dict)}
@@ -204,6 +249,18 @@ class PhotoPromos:
         return getattr(sent, 'id', None)
 
     async def run(self):
+        try:
+            async with self.worker.lock:
+                try:
+                    await self.worker.start()
+                except OSError:
+                    log.warning('OCR preloading deferred')
+            await self.process_queue()
+        finally:
+            async with self.worker.lock:
+                await self.worker.close()
+
+    async def process_queue(self):
         while True:
             key,photos,chat_id,username,title,caption,case_labels,queued_at=await self.queue.get()
             self.status['ocr']='processing';start=time.monotonic()
@@ -307,23 +364,18 @@ def make_engine():
     return engine
 
 
-def main():
-    # Cloud preprocessing stays in a disposable child, isolated from the bot.
+def process_image(path, masked_codes, case_names):
     fallback_reason = ''
     timings = {}
-    masked_codes=json.loads(sys.argv[2]) if len(sys.argv)>2 else []
-    case_names=json.loads(sys.argv[3]) if len(sys.argv)>3 else []
     if os.getenv('GROQ_API_KEY'):
         try:
             if masked_codes:
                 from cloud_ocr import recognize_masked
-                codes=recognize_masked(sys.argv[1],os.environ['GROQ_API_KEY'],masked_codes,case_names)
-                print(json.dumps({'codes':codes,'backend':'groq-masked-suffix'}))
-                return
+                codes=recognize_masked(path,os.environ['GROQ_API_KEY'],masked_codes,case_names)
+                return {'codes':codes,'backend':'groq-masked-suffix'}
             from cloud_ocr import recognize
-            codes=recognize(sys.argv[1],os.environ['GROQ_API_KEY'],case_names,timings)
-            print(json.dumps({'codes':codes,'backend':'groq-crops','timings':timings}))
-            return
+            codes=recognize(path,os.environ['GROQ_API_KEY'],case_names,timings)
+            return {'codes':codes,'backend':'groq-crops','timings':timings}
         except Exception as exc:
             fallback_reason=type(exc).__name__+':'+(str(exc) if type(exc) is ValueError else str(getattr(exc,'status','')))
             print('Cloud OCR fallback: '+fallback_reason,file=sys.stderr)
@@ -333,7 +385,7 @@ def main():
     import numpy as np
     from rapidocr_onnxruntime import RapidOCR
     Image.MAX_IMAGE_PIXELS=20_000_000
-    with Image.open(sys.argv[1]) as picture:
+    with Image.open(path) as picture:
         picture=picture.convert('RGB')
         picture.thumbnail((1600,1600))
         pixels=np.array(picture)[:,:,::-1].copy()
@@ -341,9 +393,36 @@ def main():
     codes = recognize_image(engine,pixels)
     timings['local'] = round(time.monotonic() - started, 3)
     result={'codes':codes,'backend':'local','fallback_reason':fallback_reason,'timings':timings}
-    if sys.platform!='win32':
-        import resource
-        result['peak_rss_mb']=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1)
-    print(json.dumps(result))
+    return result
 
-if __name__=='__main__':main()
+
+def main():
+    if sys.argv[1] != '--worker':
+        masked = json.loads(sys.argv[2]) if len(sys.argv) > 2 else []
+        names = json.loads(sys.argv[3]) if len(sys.argv) > 3 else []
+        print(json.dumps(process_image(sys.argv[1], masked, names)))
+        return
+
+    if os.getenv('GROQ_API_KEY'):
+        # Import before the first post arrives. Keep RapidOCR lazy.
+        import aiohttp
+        import cv2
+        import cloud_ocr
+        from PIL import Image, ImageOps
+        Image.init()
+
+    for line in sys.stdin.buffer:
+        try:
+            result = process_image(*json.loads(line))
+            if sys.platform == 'linux':
+                import resource
+                result['peak_rss_mb'] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+        except Exception as exc:
+            result = {'error': type(exc).__name__}
+        print(json.dumps(result), flush=True)
+        if result.get('backend') == 'local' or 'error' in result:
+            return
+
+
+if __name__ == '__main__':
+    main()

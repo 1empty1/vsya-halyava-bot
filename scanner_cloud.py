@@ -1322,7 +1322,8 @@ async def start_scanners(msg_queue, runtime=None):
     comments_client = tg_client
     chat_resolver = ChatResolver()
     from promo_ocr import PhotoPromos
-    photo_promos = PhotoPromos(tg_client, TG_FORWARD_GROUP, SEEN_PROMOS, save_promo, msg_queue.status)
+    photo_promos = PhotoPromos(tg_client, TG_FORWARD_GROUP, SEEN_PROMOS, save_promo, msg_queue.status,
+                               worker=runtime.get('ocr_worker') if runtime is not None else None)
     from magic_giveaways import GiveawayQueue
     magic_giveaways = GiveawayQueue(DB_PATH)
     twitch_bot.magic_giveaways = magic_giveaways

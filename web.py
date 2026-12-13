@@ -120,6 +120,8 @@ async def startup(app):
     app['checkpoint_healthy'] = True
     app['healthy'] = True
     checkpoint.saved_changes = (store.db.total_changes, store.db.execute('PRAGMA data_version').fetchone()[0])
+    from promo_ocr import OCRWorker
+    app['ocr_worker'] = OCRWorker()
     app['worker'] = asyncio.create_task(deliver(app))
     app['persist_worker'] = asyncio.create_task(persist_bot_state(app))
     if os.getenv('ENABLE_SCANNER', '0') == '1':
@@ -214,6 +216,8 @@ async def cleanup(app):
     if 'scanner_runner' in app:
         from scanner_host import stop
         await stop(app)
+    if 'ocr_worker' in app:
+        await app['ocr_worker'].close()
     worker = app.get('worker')
     if worker:
         worker.cancel()
@@ -300,23 +304,19 @@ def make_app():
             raise web.HTTPUnauthorized()
         import tempfile
         import base64
-        import sys
         body=await request.json()
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'probe.jpg'
             path.write_bytes(base64.b64decode(body['image'],validate=True))
             started=asyncio.get_running_loop().time()
-            process=await asyncio.create_subprocess_exec(sys.executable,str(Path(__file__).with_name('promo_ocr.py')),str(path),stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
+            from promo_ocr import caption_cases
+            names = caption_cases(body.get('caption', ''))
             try:
-                output,_=await asyncio.wait_for(process.communicate(),90)
-                if process.returncode:raise web.HTTPBadGateway()
-                result=json.loads(output)
-                result['seconds']=round(asyncio.get_running_loop().time()-started,2)
-                return web.json_response(result)
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.communicate()
+                result = await request.app['ocr_worker'].request(path, case_names=names)
+            except (RuntimeError, OSError, asyncio.TimeoutError):
+                raise web.HTTPBadGateway()
+            result['seconds'] = round(asyncio.get_running_loop().time() - started, 3)
+            return web.json_response(result)
     app.router.add_post('/admin/ocr-probe', ocr_probe)
 
 
