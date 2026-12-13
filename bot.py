@@ -15,11 +15,19 @@ CATEGORIES = {'betboom': 'BetBoom', 'upgrader': 'Upgrader', 'caser': 'Caser',
 log = logging.getLogger('halyava')
 
 
+FEED_HEADER = re.compile(r'^(?:🪄 (MagicDrop) · Промокоды|🎡 (BetBoom) · Колесо фрибетов|🎁 (MagicDrop|DogDrop|Caser|Upgrader) · Розыгрыш)\n')
+
+
 def is_scanner_post(text):
+    if FEED_HEADER.match(text):
+        return True
     return bool(re.search(r'^(?:🎁\s*РОЗЫГРЫШ\s*\||[^\w\n]*\b(?:TELEGRAM|TWITCH|VK)\s*\|)', text))
 
 
 def classify(text):
+    match = FEED_HEADER.match(text)
+    if match:
+        return {next(v for v in match.groups() if v).lower()}
     # Original quoted text can advertise unrelated sites: classify the scanner header only.
     header = re.split(r'📝\s*Оригинал', text, maxsplit=1)[0]
     result = set()

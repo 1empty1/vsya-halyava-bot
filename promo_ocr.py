@@ -220,20 +220,14 @@ class PhotoPromos:
         new=list(dict.fromkeys(c for c in values if c not in self.seen))
         if not new:return
         link=f'https://t.me/{username}/{post_id}' if username else (f'https://t.me/c/{str(chat_id).removeprefix("-100")}/{post_id}' if chat_id else '')
-        text='✈️ TELEGRAM | MAGIC DROP · '+html.escape(str(title or username or chat_id))+'\n\n'
+        import feed
         display=list(dict.fromkeys(values)) if photos else new
         lines=[]
         for code in display:
-            line='🔑 <code>'+html.escape(code)+'</code>'
-            case=records.get(code)
             case_url=next((item.get('case_url','') for item in codes if isinstance(item,dict) and item.get('code')==code),'')
-            if case:
-                escaped=html.escape(case)
-                line+=' - <a href="'+html.escape(case_url,quote=True)+'">'+escaped+'</a>' if case_url else ' - '+escaped
-            lines.append(line)
-        text+='\n\n'.join(lines)
-        text+='\n\n📷 Распознано с картинки. Проверь похожие символы 0/O и 1/I в оригинале.'
-        if link:text+='\n📢 Оригинал: '+link
+            lines.append(feed.promo_block(code, records.get(code), case_url))
+        text=feed.magic_post('TELEGRAM', title or username or chat_id, link, lines,
+                             '📷 Распознано с картинки · Проверь 0/O и 1/I')
         if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
             sent = await self.client.send_file(self.destination,photos[0] if len(photos)==1 else photos,caption=text,parse_mode='html')
         elif photos:

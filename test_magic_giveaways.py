@@ -56,5 +56,6 @@ class GiveawayTests(unittest.IsolatedAsyncioTestCase):
  async def test_category(self):
   from bot import classify,is_scanner_post
   q=GiveawayQueue(self.path);q.enqueue('https://magic-drop.win/giveaway/x/123','TELEGRAM','one')
-  send=AsyncMock();await q.deliver_one(send,AsyncMock());text=send.call_args.args[0]
+  send=AsyncMock();await q.deliver_one(send,AsyncMock());from feed import parse_queue
+  text=parse_queue(send.call_args.args[0])[0]
   self.assertTrue(is_scanner_post(text));self.assertEqual(classify(text),{'magicdrop'})

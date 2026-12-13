@@ -21,12 +21,13 @@ class GiveawayQueue:
         with closing(sqlite3.connect(path)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS magic_giveaways(key TEXT PRIMARY KEY,url TEXT NOT NULL,message TEXT NOT NULL,random_id INTEGER NOT NULL,state TEXT NOT NULL DEFAULT \'pending\')')
 
-    def enqueue(self, text, platform, source):
+    def enqueue(self, text, platform, source, origin=None):
+        import feed
         from scanner_stats import record
         added = 0
         with closing(sqlite3.connect(self.path)) as db, db:
             for key, url in extract(text):
-                message = f'🎁 РОЗЫГРЫШ | {platform}\n🎯 Magic Drop\n📢 Источник: {source}\n👤 Партнёр: {key.split("/")[0]}\n\n🔗 {url}'
+                message = feed.raffle('MagicDrop', url, platform, source, origin)
                 inserted = db.execute('INSERT OR IGNORE INTO magic_giveaways(key,url,message,random_id) VALUES(?,?,?,?)', (key,url,message,secrets.randbits(63))).rowcount
                 added += inserted
                 record(db, 'raffle' if inserted else 'repeat', 'magic')
@@ -48,8 +49,10 @@ class GiveawayQueue:
     async def run(self, client, destination, save):
         from telethon.tl.functions.messages import SendMessageRequest
         async def send(message, random_id):
+            from feed import parse_queue
+            message, entities = parse_queue(message)
             peer = await client.get_input_entity(destination)
-            await client(SendMessageRequest(peer=peer,message=message,random_id=random_id,no_webpage=True))
+            await client(SendMessageRequest(peer=peer,message=message, entities=entities,random_id=random_id,no_webpage=True))
         while True:
             try:
                 if destination and client.is_connected():

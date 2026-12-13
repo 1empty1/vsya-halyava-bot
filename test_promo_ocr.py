@@ -94,19 +94,21 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   saved=[];service=PhotoPromos(client,100,seen,lambda *x:saved.append(x),{})
   await service.publish(['MD-AAAA-BBBB-CCCC'],5,'source','Source')
   text=client.send_message.call_args.args[1]
+  from telethon.extensions.html import parse
+  text=parse(text)[0]
   self.assertTrue(is_scanner_post(text));self.assertEqual(classify(text),{'magicdrop'})
   self.assertEqual(seen,{'MD-AAAA-BBBB-CCCC'});self.assertEqual(len(saved),1)
   await service.publish(['MD-AAAA-BBBB-CCCC'],5,'source','Source')
   self.assertEqual(client.send_message.await_count,1)
 
- async def test_publish_links_case_name_in_existing_line_format(self):
+ async def test_publish_links_case_name_above_code(self):
   client=SimpleNamespace(send_message=AsyncMock())
   service=PhotoPromos(client,100,set(),lambda *x:None,{})
   await service.publish([{'code':'MD-AAAA-BBBB-CCCC','case':'Bandurka','case_url':'https://magic-drop.win/case/bandurka'}],5,'source','Source')
   text=client.send_message.call_args.kwargs['parse_mode']
   body=client.send_message.call_args.args[1]
   self.assertEqual(text,'html')
-  self.assertIn('MD-AAAA-BBBB-CCCC</code> - <a href="https://magic-drop.win/case/bandurka">Bandurka</a>',body)
+  self.assertIn('📦 <a href="https://magic-drop.win/case/bandurka">Bandurka</a>\n🔑 <code>MD-AAAA-BBBB-CCCC</code>',body)
   self.assertNotIn('📦 Bandurka',body)
 
  async def test_only_allowlisted_channels_enter_ocr_queue(self):

@@ -74,7 +74,7 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
             ('MD-V3O5-2J34-ZJVW', 'bandurka', 'TWITCH'),
         ])
         sent = [call.args[1] for call in self.scanner.tg_client.send_message.await_args_list]
-        self.assertIn('`MD-T9TE-WZD4-AH5V`', sent[0])
+        self.assertIn('<code>MD-T9TE-WZD4-AH5V</code>', sent[0])
         self.assertIn('u=777hemarioprime777', sent[1])
         self.assertEqual(reader.status['twitch_messages_received'], 2)
 
