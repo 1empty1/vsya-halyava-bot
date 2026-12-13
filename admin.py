@@ -318,6 +318,54 @@ class Admin:
         await self.show(sender,reply,rows,panel_id)
         return True
 
+    async def sync_twitch(self, entries):
+        """Check current logins by stable Twitch ID before applying a batch."""
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 20:
+            raise ValueError('Expected 1 to 20 channels')
+        query = 'query($id:ID!){user(id:$id){id login}}'
+        updates = []
+        for item in entries:
+            if not isinstance(item, dict) or not re.fullmatch(r'[0-9]{1,16}', str(item.get('id'))):
+                raise ValueError('Missing Twitch ID')
+            name = normalize_channel(str(item.get('login', '')), 'TWITCH')
+            old = normalize_channel(str(item['old']), 'TWITCH') if item.get('old') else None
+            updates.append((str(item['id']), name, old))
+        payload = [{'query': query, 'variables': {'id': uid}} for uid, _, _ in updates]
+        old_names = [old for _, _, old in updates if old]
+        if old_names:
+            payload.append({'query': 'query($names:[String!]!){users(logins:$names){login}}',
+                            'variables': {'names': old_names}})
+        async with self.app['session'].post('https://gql.twitch.tv/gql',
+                headers={'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko'}, json=payload) as response:
+            response.raise_for_status()
+            rows = await response.json()
+        if not isinstance(rows, list) or len(rows) != len(payload) or any(r.get('errors') for r in rows):
+            raise RuntimeError('Twitch lookup failed')
+        if old_names and rows[-1]['data']['users'] != [None] * len(old_names):
+            raise ValueError('An old login is in use')
+        for (uid, name, _), row in zip(updates, rows):
+            user = row['data']['user']
+            if not user or user['id'] != uid or user['login'].lower() != name:
+                raise ValueError('Twitch identity changed')
+
+        scanner = self.app['scanner_store']
+        db = scanner.db
+        with db:
+            for _, name, old in updates:
+                exists = channel_exists(db, name, 'TWITCH')
+                if old and old != name:
+                    record = db.execute("SELECT id FROM channels WHERE platform='TWITCH' AND lower(name)=?", (old,)).fetchone()
+                    if not record and not exists:
+                        raise ValueError('Old channel missing')
+                    if record and exists:
+                        db.execute("DELETE FROM channels WHERE id=?", (record[0],))
+                    elif record:
+                        db.execute("UPDATE channels SET name=? WHERE id=?", (name, record[0]))
+                elif not exists:
+                    db.execute("INSERT INTO channels(name,platform) VALUES(?,'TWITCH')", (name,))
+        await self.app['scanner_checkpoint'].save(scanner)
+        return [name for _, name, _ in updates]
+
     async def apply(self, row):
         scanner = self.app.get('scanner_store')
         if scanner is None:
@@ -326,15 +374,24 @@ class Admin:
         name = normalize_channel(row['name'], platform) if row['action'] == 'add' else row['name']
         db = scanner.db
         exists = channel_exists(db, name, platform)
-        if row['action'] == 'add' and not exists and platform == 'TELEGRAM':
+        verify = row.get('verify_membership', False) if isinstance(row, dict) else False
+        if row['action'] == 'add' and platform == 'TELEGRAM' and (not exists or verify):
             client = self.app.get('scanner_telegram_client')
             if client is None or not client.is_connected():
                 raise RuntimeError('Telegram reconnecting')
             entity = await client.get_entity(name)
             if not getattr(entity, 'broadcast', False):
                 raise ValueError('Это не публичный Telegram-канал.')
-            await client(JoinChannelRequest(entity))
+            if not verify or getattr(entity, 'left', True):
+                await client(JoinChannelRequest(entity))
+            if verify:
+                from telethon.tl.functions.channels import GetParticipantRequest
+                await client(GetParticipantRequest(entity, 'me'))
             name = (entity.username or name).lower()
+            for alias in (str(entity.id), f'-100{entity.id}'):
+                if channel_exists(db, alias, platform):
+                    name = alias
+                    break
         elif row['action'] == 'add' and not exists and platform == 'TWITCH':
             query = 'query($login:String!){user(login:$login){id}}'
             async with self.app['session'].post('https://gql.twitch.tv/gql', headers={'Client-Id':'kimne78kx3ncx6brgo4mv6wki5h1ko'}, json={'query':query,'variables':{'login':name}}) as response:

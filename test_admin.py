@@ -85,7 +85,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         scanner.db.execute('CREATE TABLE channels(id INTEGER PRIMARY KEY,name TEXT,platform TEXT)')
         client = AsyncMock()
         client.is_connected = lambda: True
-        client.get_entity.return_value = SimpleNamespace(broadcast=True,username='Example')
+        client.get_entity.return_value = SimpleNamespace(id=123, broadcast=True,username='Example')
         checkpoint = SimpleNamespace(save=AsyncMock())
         self.admin.app.update(scanner_store=scanner,scanner_telegram_client=client,scanner_checkpoint=checkpoint)
         row={'name':'example','platform':'TELEGRAM','action':'add'}
@@ -95,6 +95,31 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scanner.db.execute('SELECT count(*) FROM channels').fetchone()[0],1)
         checkpoint.save.assert_awaited()
         scanner.db.close()
+
+    async def test_verified_twitch_sync_is_idempotent(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        scanner = Store(Path(self.tmp.name)/'sync.db')
+        scanner.db.execute('CREATE TABLE channels(id INTEGER PRIMARY KEY,name TEXT,platform TEXT)')
+        scanner.db.executemany("INSERT INTO channels(name,platform) VALUES(?,'TWITCH')",
+                               [('old',), ('duplicate',), ('current',)])
+        scanner.db.commit()
+        session = MagicMock()
+        response = MagicMock()
+        session.post.return_value.__aenter__.return_value = response
+        entries = [{'old':'old','login':'new','id':'11'},
+                   {'old':'duplicate','login':'current','id':'12'},
+                   {'login':'other','id':'13'}]
+        replies = [{'data':{'user':{'login':x['login'], 'id':x['id']}}} for x in entries]
+        response.json = AsyncMock(return_value=replies + [{'data':{'users':[None, None]}}])
+        self.admin.app.update(scanner_store=scanner, session=session,
+                              scanner_checkpoint=SimpleNamespace(save=AsyncMock()))
+        await self.admin.sync_twitch(entries)
+        await self.admin.sync_twitch(entries)
+        self.assertEqual([r[0] for r in scanner.db.execute('SELECT name FROM channels ORDER BY id')],
+                         ['new', 'current', 'other'])
+        with self.assertRaises(ValueError):
+            await self.admin.sync_twitch([dict(entries[0], login='wrong'), *entries[1:]])
 
     async def test_delete_removes_legacy_forms_and_keeps_other_platform(self):
         scanner = Store(Path(self.tmp.name)/'scanner.db')

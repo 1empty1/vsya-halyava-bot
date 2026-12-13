@@ -265,9 +265,28 @@ def make_app():
             name = normalize_channel(body['name'], body['platform'])
         except ValueError:
             raise web.HTTPBadRequest()
-        result = await asyncio.wait_for(request.app['bot'].admin.apply({'action':'add', 'platform':body['platform'], 'name':name}), 60)
+        from telethon import errors
+        try:
+            result = await asyncio.wait_for(request.app['bot'].admin.apply(
+                {'action':'add', 'platform':body['platform'], 'name':name,
+                 'verify_membership':body.get('verify_membership') is True}), 60)
+        except errors.FloodWaitError as exc:
+            return web.json_response({'error':'FloodWait', 'seconds':exc.seconds}, status=429)
+        except (errors.RPCError, ValueError) as exc:
+            return web.json_response({'error':type(exc).__name__}, status=422)
         return web.json_response({'result': result}, headers={'Cache-Control':'no-store'})
     app.router.add_post('/admin/channels-add', channel_add)
+    async def sync_twitch(request):
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        try:
+            synced = await request.app['bot'].admin.sync_twitch(await request.json())
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        return web.json_response({'synced': synced})
+
+    app.router.add_post('/admin/twitch-sync', sync_twitch)
+
     async def gemini_probe(request):
         # Owner-only diagnostic: fixed upstream, no key persistence or logging.
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
