@@ -32,8 +32,11 @@ def prepare(path):
     with Image.open(path) as source:
         source.thumbnail((1600,1600))
         picture = source.convert('RGB')
-    rgb = np.array(picture)
-    mask = ((rgb.min(axis=2)>170) & (rgb.max(axis=2)-rgb.min(axis=2)<65)).astype('uint8')*255
+    red, green, blue = cv2.split(np.asarray(picture))
+    darkest = cv2.min(cv2.min(red, green), blue)
+    brightest = cv2.max(cv2.max(red, green), blue)
+    mask = cv2.bitwise_and(cv2.compare(darkest, 170, cv2.CMP_GT),
+                           cv2.compare(cv2.subtract(brightest, darkest), 65, cv2.CMP_LT))
     _,_,stats,_ = cv2.connectedComponentsWithStats(mask)
     glyphs = [(int(x),int(y),int(w),int(h)) for x,y,w,h,a in stats[1:]
               if 12<=h<=90 and 2<=w<=h*1.5 and a>h*2]
