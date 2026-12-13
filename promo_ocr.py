@@ -145,7 +145,7 @@ class OCRWorker:
                 if result.get('error'):
                     await self.close()
                     raise RuntimeError('OCR failed: ' + result['error'])
-                if result['backend'] == 'local' or result.get('peak_rss_mb', 0) > 180:
+                if result['backend'] == 'local' or result.get('rss_mb', 0) > 180:
                     await self.close()
                     try:
                         await self.start()
@@ -206,9 +206,10 @@ class PhotoPromos:
                 raise ValueError('Image missing or too large')
             started = time.monotonic()
             result = await self.worker.request(path, masked_codes or [], case_names or caption_names or [])
-            log.info('Photo OCR child chat=%s post=%s backend=%s download=%.3fs child=%.3fs stages=%s fallback=%s peak_rss_mb=%s',
+            log.info('Photo OCR child chat=%s post=%s backend=%s download=%.3fs child=%.3fs stages=%s fallback=%s peak_rss_mb=%s rss_mb=%s',
                      *post, result.get('backend', 'local'), download_seconds, time.monotonic() - started,
-                     result.get('timings', {}), result.get('fallback_reason', ''), result.get('peak_rss_mb', 'unknown'))
+                     result.get('timings', {}), result.get('fallback_reason', ''), result.get('peak_rss_mb', 'unknown'),
+                     result.get('rss_mb', 'unknown'))
             self.status['ocr_backend']=result.get('backend','local')
             self.status['ocr_fallback_reason']=result.get('fallback_reason','')
             return result['codes']
@@ -411,12 +412,19 @@ def main():
         from PIL import Image, ImageOps
         Image.init()
 
-    for line in sys.stdin.buffer:
+    for job, line in enumerate(sys.stdin.buffer, 1):
         try:
             result = process_image(*json.loads(line))
+            result['worker_job'] = job
             if sys.platform == 'linux':
                 import resource
                 result['peak_rss_mb'] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+                # Peak RSS can include the parent's footprint before exec.
+                try:
+                    pages = int(Path('/proc/self/statm').read_text().split()[1])
+                    result['rss_mb'] = round(pages * os.sysconf('SC_PAGE_SIZE') / 2**20, 1)
+                except (OSError, IndexError, ValueError):
+                    pass
         except Exception as exc:
             result = {'error': type(exc).__name__}
         print(json.dumps(result), flush=True)

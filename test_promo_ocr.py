@@ -16,7 +16,8 @@ def fake_worker(*responses):
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def test_crash_retry_reuse_and_local_recycle(self):
         crashed = fake_worker(b'')
-        warm = fake_worker(b'{"backend":"groq-crops","codes":[]}', b'{"backend":"local","codes":[]}')
+        warm = fake_worker(b'{"backend":"groq-crops","peak_rss_mb":216,"rss_mb":85,"codes":[]}',
+                           b'{"backend":"local","codes":[]}')
         replacement = fake_worker()
         worker = OCRWorker()
         with patch('asyncio.create_subprocess_exec', side_effect=[crashed, warm, replacement]) as spawn:
