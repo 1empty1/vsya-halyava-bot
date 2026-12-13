@@ -72,8 +72,12 @@ class Store:
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
         ''')
 
-        if 'variants' not in {r[1] for r in self.db.execute('PRAGMA table_info(deliveries)')}:
+        delivery_columns = {r[1] for r in self.db.execute('PRAGMA table_info(deliveries)')}
+        if 'variants' not in delivery_columns:
             self.db.execute('ALTER TABLE deliveries ADD COLUMN variants TEXT')
+        if 'queued_at' not in delivery_columns:
+            self.db.execute('ALTER TABLE deliveries ADD COLUMN queued_at REAL')
+        self.db.execute("CREATE INDEX IF NOT EXISTS ready_delivery ON deliveries(id,due) WHERE state='pending'")
         columns = {r[1] for r in self.db.execute('PRAGMA table_info(users)')}
         for name, definition in [('banned','INTEGER NOT NULL DEFAULT 0'),('username',"TEXT NOT NULL DEFAULT ''"),('display_name',"TEXT NOT NULL DEFAULT ''")]:
             if name not in columns:
@@ -138,11 +142,16 @@ class Store:
             new = self.db.execute('INSERT OR IGNORE INTO posts VALUES(?,?)', (chat_id, message_id)).rowcount
             if not new:
                 return
-            users = self.db.execute('SELECT id FROM users WHERE active=1 AND banned=0').fetchall()
-            for user in users:
-                if self.preferences(user['id']) & categories:
-                    self.db.execute('INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories,variants) VALUES(?,?,?,?,?)',
-                                    (user['id'], chat_id, message_id, json.dumps(sorted(categories)), json.dumps(variants,ensure_ascii=False) if variants else None))
+            keys = sorted(categories)
+            placeholders = ','.join('?' for _ in keys)
+            return self.db.execute(f"""
+                INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories,variants,queued_at)
+                SELECT id,?,?,?,?,? FROM users
+                WHERE active=1 AND banned=0 AND EXISTS (
+                    SELECT 1 FROM preferences WHERE user_id=users.id AND category IN ({placeholders})
+                ) ORDER BY id
+            """, (chat_id, message_id, json.dumps(keys), json.dumps(variants,ensure_ascii=False) if variants else None,
+                  time.time(), *keys)).rowcount
 
     def pending(self):
         return self.db.execute("SELECT * FROM deliveries WHERE state='pending' AND due<=? ORDER BY id LIMIT 50", (time.time(),)).fetchall()
@@ -180,6 +189,7 @@ class Bot:
         self.token, self.store, self.source_chat, self.senders = token, store, source_chat, set(senders)
         self.session = None
         self.admin = None
+        self.delivery_ready = asyncio.Event()
 
     async def api(self, method, **payload):
         async with self.session.post('https://api.telegram.org/bot'+self.token+'/'+method, json=payload) as response:
@@ -282,7 +292,20 @@ class Bot:
             except (KeyError, TypeError, ValueError):
                 log.warning('Incomplete raffle links in group message %s', message['message_id'])
                 return
-        self.store.enqueue(chat['id'], message['message_id'], classify(text), variants)
+        if self.store.enqueue(chat['id'], message['message_id'], classify(text), variants):
+            self.delivery_ready.set()
+
+    async def wait_for_delivery(self, timeout):
+        # Clear before the synchronous queue check, so arrivals cannot be lost.
+        self.delivery_ready.clear()
+        rows = self.store.pending()
+        if rows:
+            return rows
+        try:
+            await asyncio.wait_for(self.delivery_ready.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        return self.store.pending()
 
     async def send_delivery(self, row):
         if row['variants']:
@@ -297,7 +320,7 @@ class Bot:
 
     async def deliveries(self):
         while True:
-            for row in self.store.pending():
+            for row in await self.wait_for_delivery(1):
                 if not self.store.still_wanted(row):
                     self.store.finish(row['id'], 'cancelled')
                     continue
@@ -318,7 +341,6 @@ class Bot:
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     self.store.retry(row['id'], 15)
                 await asyncio.sleep(.1)
-            await asyncio.sleep(1)
 
     async def run(self):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as session:

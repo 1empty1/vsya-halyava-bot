@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 import zlib
 import uuid
 from pathlib import Path
@@ -170,40 +171,63 @@ async def persist_bot_state(app):
             await asyncio.sleep(5)
             app['persist_event'].set()
 
+DELIVERY_FALLBACK = 3.0
+SEND_INTERVAL = 0.1
+
+
 async def deliver(app):
+    # Only one worker consumes these rows. All SQLite operations are synchronous
+    # on this event loop. Never keep the webhook lock across Telegram I/O.
+    bot, store = app['bot'], app['store']
+    next_send = 0.0
     while True:
         try:
-            async with app['lock']:
-                store = app['store']
-                for row in store.pending()[:10]:
-                    if not store.still_wanted(row):
-                        store.finish(row['id'], 'cancelled')
-                        continue
-                    try:
-                        await app['bot'].send_delivery(row)
-                        store.finish(row['id'], 'sent')
-                    except APIError as exc:
-                        if exc.code == 403:
-                            store.stop(row['user_id'])
-                        elif exc.code == 400:
-                            store.finish(row['id'], 'failed')
-                            log.warning('Source post unavailable for copying')
-                        else:
-                            store.retry(row['id'], exc.retry_after or 30)
-                            if exc.code == 429:
-                                break
-                    except (aiohttp.ClientError, asyncio.TimeoutError):
-                        store.retry(row['id'], 30)
-                    await asyncio.sleep(.1)
-                if store.db.total_changes:
-                    app['persist_event'].set()
-                app['healthy'] = True
+            rows = await bot.wait_for_delivery(DELIVERY_FALLBACK)
+            if not rows:
+                continue
+            for row in rows[:10]:
+                delay = next_send - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                # Stop/ban may have cancelled this batch during the previous send.
+                current = store.db.execute("SELECT 1 FROM deliveries WHERE id=? AND state='pending'",
+                                           (row['id'],)).fetchone()
+                if not current:
+                    continue
+                if not store.still_wanted(row):
+                    store.finish(row['id'], 'cancelled')
+                    continue
+                started = time.monotonic()
+                next_send = started + SEND_INTERVAL
+                queued = time.time() - row['queued_at'] if row['queued_at'] else None
+                try:
+                    await bot.send_delivery(row)
+                    store.finish(row['id'], 'sent')
+                    if queued is not None:
+                        log.info('[DM] post=%s queue_ms=%.0f api_ms=%.0f retries=%s',
+                                 row['message_id'], queued * 1000, (time.monotonic()-started)*1000, row['attempts'])
+                except APIError as exc:
+                    if exc.code == 403:
+                        store.stop(row['user_id'])
+                    elif exc.code == 400:
+                        store.finish(row['id'], 'failed')
+                        log.warning('Source post unavailable for copying')
+                    else:
+                        store.retry(row['id'], exc.retry_after or 30)
+                        if exc.code == 429:
+                            app['persist_event'].set()
+                            await asyncio.sleep(exc.retry_after or 30)
+                            break
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    store.retry(row['id'], 30)
+            app['persist_event'].set()
+            app['healthy'] = True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             app['healthy'] = False
             log.warning('Delivery will retry: %s', type(exc).__name__)
-        await asyncio.sleep(3)
+            await asyncio.sleep(DELIVERY_FALLBACK)
 
 async def health(request):
     healthy = request.app.get('healthy', False) and request.app.get('checkpoint_healthy', True)
