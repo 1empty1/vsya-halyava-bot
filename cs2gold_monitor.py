@@ -11,7 +11,7 @@ import aiohttp
 CS2GOLD_RAFFLE_API = "https://cs2.gold/api/partners/raffles/{raffle_id}"
 CS2GOLD_RAFFLE_URL = "https://cs2.gold/raffle/{raffle_id}"
 DEFAULT_FIRST_RAFFLE_ID = 59
-DEFAULT_POLL_INTERVAL_SECONDS = 10 * 60
+DEFAULT_POLL_INTERVAL_SECONDS = 30
 
 logger = logging.getLogger("scanner.cs2gold")
 

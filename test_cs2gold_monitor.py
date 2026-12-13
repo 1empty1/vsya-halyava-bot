@@ -44,8 +44,8 @@ class CS2GoldRaffleMonitorTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.temp_directory.cleanup()
 
-    def test_default_poll_interval_is_ten_minutes(self):
-        self.assertEqual(DEFAULT_POLL_INTERVAL_SECONDS, 600)
+    def test_default_poll_interval_is_thirty_seconds(self):
+        self.assertEqual(DEFAULT_POLL_INTERVAL_SECONDS, 30)
 
     async def test_not_found_keeps_waiting_for_the_same_id(self):
         async def fetch(raffle_id):
