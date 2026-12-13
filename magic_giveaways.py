@@ -22,11 +22,14 @@ class GiveawayQueue:
             db.execute('CREATE TABLE IF NOT EXISTS magic_giveaways(key TEXT PRIMARY KEY,url TEXT NOT NULL,message TEXT NOT NULL,random_id INTEGER NOT NULL,state TEXT NOT NULL DEFAULT \'pending\')')
 
     def enqueue(self, text, platform, source):
+        from scanner_stats import record
         added = 0
         with closing(sqlite3.connect(self.path)) as db, db:
             for key, url in extract(text):
                 message = f'🎁 РОЗЫГРЫШ | {platform}\n🎯 Magic Drop\n📢 Источник: {source}\n👤 Партнёр: {key.split("/")[0]}\n\n🔗 {url}'
-                added += db.execute('INSERT OR IGNORE INTO magic_giveaways(key,url,message,random_id) VALUES(?,?,?,?)', (key,url,message,secrets.randbits(63))).rowcount
+                inserted = db.execute('INSERT OR IGNORE INTO magic_giveaways(key,url,message,random_id) VALUES(?,?,?,?)', (key,url,message,secrets.randbits(63))).rowcount
+                added += inserted
+                record(db, 'raffle' if inserted else 'repeat', 'magic')
         return added
 
     async def deliver_one(self, send, save):

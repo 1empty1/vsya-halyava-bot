@@ -220,6 +220,8 @@ def load_seen_promos_from_db():
     except:
         pass
 
+import scanner_stats
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -227,6 +229,7 @@ def init_db():
     c.execute('CREATE TABLE IF NOT EXISTS channels\n                 (id INTEGER PRIMARY KEY, name TEXT, platform TEXT)')
     c.execute("CREATE TABLE IF NOT EXISTS raffles\n                 (id INTEGER PRIMARY KEY,\n                  channel TEXT,\n                  site TEXT,\n                  raffle_url TEXT,\n                  raffle_id TEXT,\n                  first_seen TEXT,\n                  last_seen TEXT,\n                  message_count INTEGER DEFAULT 1,\n                  status TEXT DEFAULT 'active')")
     c.execute('CREATE TABLE IF NOT EXISTS telegram_channels\n                 (id INTEGER PRIMARY KEY,\n                  channel_username TEXT UNIQUE,\n                  streamer_name TEXT,\n                  site TEXT)')
+    scanner_stats.start(conn)
     c.execute('SELECT COUNT(*) FROM channels')
     if c.fetchone()[0] == 0:
         default_twitch = ['1centner1', 'autolafa', 'azrael_the_legend', 'bandurka', 'bib4ek', 'neclar1s1337']
@@ -299,6 +302,7 @@ def save_promo(code, channel, platform, timestamp):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute('INSERT INTO promos (code, channel, platform, timestamp) VALUES (?, ?, ?, ?)', (code, channel, platform, timestamp))
+    scanner_stats.record(conn, 'promo', platform)
     conn.commit()
     conn.close()
 
@@ -334,6 +338,7 @@ def save_betboom_raffle(channel, raffle_url, raffle_id):
             conn.execute('INSERT INTO raffles (channel,site,raffle_url,raffle_id,first_seen,last_seen,message_count,status) VALUES (?,?,?,?,?,?,?,?)', (channel, 'betboom', raffle_url, raffle_id, timestamp, timestamp, 1, 'active'))
         else:
             conn.execute("UPDATE raffles SET last_seen=?, message_count=?, status='active' WHERE id=?", (timestamp, (row[2] or 0) + 1, row[0]))
+        scanner_stats.record(conn, 'raffle' if notify else 'repeat', 'betboom')
         conn.commit()
         return notify
     except Exception:
@@ -382,6 +387,7 @@ def save_raffle(channel, site, raffle_url, raffle_id):
     else:
         should_notify = True
         c.execute('INSERT INTO raffles (channel, site, raffle_url, raffle_id, first_seen, last_seen, message_count, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (channel, site, raffle_url, raffle_id, timestamp, timestamp, 1, 'active'))
+    scanner_stats.record(conn, 'raffle' if should_notify else 'repeat', site)
     conn.commit()
     conn.close()
     return should_notify

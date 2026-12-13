@@ -123,6 +123,8 @@ class CS2GoldRaffleMonitor:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("CS2Gold raffle monitor cursor changed unexpectedly")
+            from scanner_stats import record
+            record(connection, "raffle", "cs2gold")
             connection.commit()
         finally:
             connection.close()

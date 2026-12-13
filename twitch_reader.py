@@ -149,6 +149,7 @@ class Reader:
                     self.pending.clear()
                 self.report()
                 missing_live = sorted(live - self.joined)
+                self.status['twitch_missing_live'] = missing_live
                 self.status['twitch_live_joined'] = len(live) - len(missing_live)
                 self.status['twitch_live_unmonitored'] = len(missing_live)
                 status_queue = getattr(self.scanner, 'msg_queue', None)

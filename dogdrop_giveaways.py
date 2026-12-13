@@ -39,14 +39,17 @@ class GiveawayQueue:
                 random_id INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending')""")
 
     def enqueue(self, text, platform, source):
+        from scanner_stats import record
         added = 0
         with closing(sqlite3.connect(self.path)) as db, db:
             for giveaway_id, url in extract(text):
                 message = (f'🎁 РОЗЫГРЫШ | {platform}\n🎯 DogDrop\n📢 Источник: {source}\n\n🔗 {url}')
-                added += db.execute(
+                inserted = db.execute(
                     'INSERT OR IGNORE INTO dogdrop_giveaways(id,url,message,random_id) VALUES(?,?,?,?)',
                     (giveaway_id, url, message, secrets.randbits(63)),
                 ).rowcount
+                added += inserted
+                record(db, 'raffle' if inserted else 'repeat', 'dogdrop')
         return added
 
     async def deliver_one(self, send, save):

@@ -171,7 +171,7 @@ class Bot:
         rows = [[{'text': ('✅ ' if k in chosen else '▫️ ')+name, 'callback_data': 'toggle:'+k}] for k, name in CATEGORIES.items()]
         rows += [[{'text': '✅ Включить всё', 'callback_data': 'all'}, {'text': '🔕 Отключить всё', 'callback_data': 'stop'}]]
         if self.admin and user_id in self.admin.owners:
-            rows.append([{'text':'🛠 Управление сканером','callback_data':'adm:home'}])
+            rows.append([{'text':'🎛 Центр управления','callback_data':'adm:home'}])
         return {'inline_keyboard': rows}
 
     async def menu(self, user_id, message_id=None):

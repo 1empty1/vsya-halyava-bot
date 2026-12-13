@@ -1,4 +1,5 @@
 """Private owner-only scanner management with durable, idempotent jobs."""
+import dashboard
 import asyncio
 import json
 import secrets
@@ -88,9 +89,11 @@ class Admin:
     def button(text, data):
         return {'text': text, 'callback_data': 'adm:' + data}
 
-    async def show(self, owner, text, rows, message_id=None):
+    async def show(self, owner, text, rows, message_id=None, *, rich=False):
         from bot import APIError
         payload = dict(chat_id=owner, text=text, reply_markup={'inline_keyboard':rows})
+        if rich:
+            payload.update(parse_mode='HTML', link_preview_options={'is_disabled': True})
         if message_id:
             try:
                 await self.bot.api('editMessageText', message_id=message_id, **payload)
@@ -104,12 +107,11 @@ class Admin:
 
     async def home(self, owner, message_id=None):
         self.set_ui(owner, {})
-        b=self.button
-        await self.show(owner, '🛠 Управление сканером\n\nИсточники, состояние и последние операции.\nВыбери раздел ниже.', [
-            [b('✈️ Telegram', 'list:tg:0'), b('🟣 Twitch', 'list:tw:0')],
-            [b('📊 Состояние', 'status'), b('🕘 Операции', 'jobs')],
-            [b('👥 Пользователи', 'users:0')],
-            [b('🎁 Мои подписки', 'subscriptions')]], message_id)
+        await self.panel(owner, 'home', message_id)
+
+    async def panel(self, owner, screen, mid, brand=None, page=0):
+        text, rows = dashboard.render(self, owner, screen, brand, page)
+        await self.show(owner, text, rows, mid, rich=True)
 
     async def listing(self, owner, kind, page, message_id=None):
         b=self.button
@@ -126,7 +128,7 @@ class Admin:
         if page: nav.append(b('← Назад',f'list:{kind}:{page-1}'))
         nav.append(b(f'{page+1} / {pages}',f'list:{kind}:{page}'))
         if page+1<pages: nav.append(b('Вперёд →',f'list:{kind}:{page+1}'))
-        buttons.extend([nav,[b('⌂ Главное меню','home')]])
+        buttons.extend([nav,[b('‹ Источники','sources'),b('⌂ Меню','home')]])
         await self.show(owner,f"{'✈️ Telegram' if kind=='tg' else '🟣 Twitch'} · {len(rows)} источников\nСтраница {page+1} / {pages}\n\nНажми на канал, чтобы убрать его из сканирования.",buttons,message_id)
 
     async def users_page(self, owner, page, mid=None):
@@ -195,7 +197,14 @@ class Admin:
             await self.show(owner,'⏳ Удаление принято. Сообщу результат после сохранения.',[[b('📋 К списку',f"list:{state['kind']}:{state['page']}"),b('🕘 Операции','jobs')]],mid)
             return True
         self.set_ui(owner,{})
-        if action=='home':await self.home(owner,mid)
+        if action in dashboard.SCREENS:
+            await self.panel(owner,action,mid)
+        elif action=='brand' and len(parts)==4 and parts[2] in dashboard.BRANDS and re.fullmatch(r'[0-9]{1,4}',parts[3]):
+            await self.panel(owner,'partners',mid,parts[2],int(parts[3]))
+        elif action=='view' and len(parts)==3 and parts[2] in ('0','1'):
+            self.bot.store.set(f'compact:{owner}',parts[2])
+            self.signal()
+            await self.panel(owner,'home',mid)
         elif action=='users' and len(parts)==3 and parts[2].isdigit():
             await self.users_page(owner,int(parts[2]),mid)
         elif action in ('user','ban','unban') and len(parts)==4 and parts[2].isdigit() and parts[3].isdigit():
