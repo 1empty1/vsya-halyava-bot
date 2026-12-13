@@ -37,8 +37,10 @@ def photos_for_message(message):
             photos.append(p)
     return photos
 
-def caption_cases(text, count):
+def caption_cases(text, count=None):
     matches=re.findall(r'^\s*(\d+)[).]\s*Кейс\s+(.+?)(?=\s*\(|$)', text or '', re.M | re.I)
+    if count is None:
+        count = len(matches)
     if len(matches)!=count or [int(n) for n,_ in matches]!=list(range(1,count+1)):
         return []
     return [name.strip().strip('«»"') for _,name in matches]
@@ -110,7 +112,7 @@ class PhotoPromos:
         key=(chat_id,message.id,tuple(getattr(p,'id',None) for p in photos))
         if key in self.accepted:return False
         if case_labels is None:case_labels=text_link_labels(message)
-        try:self.queue.put_nowait((key,photos,chat_id,username,title,getattr(message,'raw_text','') or getattr(message,'message','') or '',case_labels))
+        try:self.queue.put_nowait((key,photos,chat_id,username,title,getattr(message,'raw_text','') or getattr(message,'message','') or '',case_labels,time.monotonic()))
         except asyncio.QueueFull:
             self.status['ocr_last_error']='queue_full'
             log.warning('Photo OCR queue full; post=%s chat=%s',message.id,chat_id)
@@ -136,22 +138,28 @@ class PhotoPromos:
             except Exception as exc:
                 log.warning('Photo OCR recovery channel=%s reason=%s', username, type(exc).__name__)
 
-    async def recognize(self, photo, masked_codes=None, case_names=None):
+    async def recognize(self, photo, masked_codes=None, case_names=None, *, caption_names=None, post):
         with tempfile.TemporaryDirectory(prefix='halyava-ocr-') as directory:
             path=Path(directory)/'photo.jpg'
+            started = time.monotonic()
             await asyncio.wait_for(self.client.download_media(photo,file=str(path)),30)
+            download_seconds = time.monotonic() - started
             if not path.exists() or path.stat().st_size>12*1024*1024:
                 raise ValueError('Image missing or too large')
             env=os.environ.copy()
             env.update(OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1')
             args=[sys.executable,str(Path(__file__).resolve()),str(path)]
-            if masked_codes:args.extend((json.dumps(masked_codes),json.dumps(case_names or [],ensure_ascii=False)))
+            if masked_codes or caption_names:
+                args.extend((json.dumps(masked_codes or []),json.dumps(case_names or caption_names or [],ensure_ascii=False)))
+            started = time.monotonic()
             process=await asyncio.create_subprocess_exec(*args,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,env=env)
             try:
                 output,_=await asyncio.wait_for(process.communicate(),90)
                 if process.returncode:raise RuntimeError('OCR subprocess failed')
                 result=json.loads(output)
-                log.info('Photo OCR child peak_rss_mb=%s', result.get('peak_rss_mb', 'unknown'))
+                log.info('Photo OCR child chat=%s post=%s backend=%s download=%.3fs child=%.3fs stages=%s fallback=%s peak_rss_mb=%s',
+                         *post, result.get('backend', 'local'), download_seconds, time.monotonic() - started,
+                         result.get('timings', {}), result.get('fallback_reason', ''), result.get('peak_rss_mb', 'unknown'))
                 self.status['ocr_backend']=result.get('backend','local')
                 self.status['ocr_fallback_reason']=result.get('fallback_reason','')
                 return result['codes']
@@ -181,39 +189,46 @@ class PhotoPromos:
         text+='\n\n📷 Распознано с картинки. Проверь похожие символы 0/O и 1/I в оригинале.'
         if link:text+='\n📢 Оригинал: '+link
         if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
-            await self.client.send_file(self.destination,photos[0] if len(photos)==1 else photos,caption=text,parse_mode='html')
+            sent = await self.client.send_file(self.destination,photos[0] if len(photos)==1 else photos,caption=text,parse_mode='html')
         elif photos:
             await self.client.send_file(self.destination,photos[0] if len(photos)==1 else photos,caption='📷 '+link)
-            await self.client.send_message(self.destination,text,parse_mode='html',link_preview=False)
+            sent = await self.client.send_message(self.destination,text,parse_mode='html',link_preview=False)
         else:
-            await self.client.send_message(self.destination,text,parse_mode='html',link_preview=False)
+            sent = await self.client.send_message(self.destination,text,parse_mode='html',link_preview=False)
         for code in new:
             self.seen.add(code)
             self.save_promo(code,title or username or str(chat_id),'TELEGRAM',time.strftime('%H:%M:%S'))
         self.status['ocr_codes_sent']=self.status.get('ocr_codes_sent',0)+len(new)
+        if isinstance(sent, list):
+            sent = next(iter(sent), None)
+        return getattr(sent, 'id', None)
 
     async def run(self):
         while True:
-            key,photos,chat_id,username,title,caption,case_labels=await self.queue.get()
+            key,photos,chat_id,username,title,caption,case_labels,queued_at=await self.queue.get()
             self.status['ocr']='processing';start=time.monotonic()
             codes=[]
             try:
                 masked=masked_codes_from_caption(caption) if len(photos)==1 else []
                 linked_names=linked_case_names(caption,case_labels,len(masked)) if masked else []
+                post = (chat_id, key[1])
+                caption_names = caption_cases(caption) if len(photos) == 1 else []
                 if masked and linked_names:
-                    codes=await self.recognize(photos[0],masked,linked_names)
+                    codes=await self.recognize(photos[0],masked,linked_names,post=post)
                 else:
                     for photo in photos:
-                        codes.extend(await self.recognize(photo))
+                        codes.extend(await self.recognize(photo,caption_names=caption_names,post=post))
                 names=caption_cases(caption,len(codes)) if len(photos)==1 else []
                 if names:
                     codes=[dict(item,case=name) if isinstance(item,dict) else {'code':item,'case':name} for item,name in zip(codes,names)]
                 names=[item.get('case','') if isinstance(item,dict) else '' for item in codes]
                 links=case_links_from_labels(names,case_labels)
                 codes=[dict(item,case_url=url) if isinstance(item,dict) else item for item,url in zip(codes,links)]
+                send_started = time.monotonic()
+                published_id = None
                 for attempt in range(3):
                     try:
-                        await self.publish(codes,key[1],username,title,chat_id,photos)
+                        published_id = await self.publish(codes,key[1],username,title,chat_id,photos)
                         break
                     except asyncio.CancelledError:raise
                     except Exception:
@@ -221,7 +236,10 @@ class PhotoPromos:
                         await asyncio.sleep(5)
                 self.status['ocr_last_processed_at']=int(time.time())
                 self.status['ocr_last_seconds']=round(time.monotonic()-start,1)
-                log.info('Photo OCR chat=%s post=%s codes=%s elapsed=%.1fs',chat_id,key[1],len({c['code'] if isinstance(c,dict) else c for c in codes}),time.monotonic()-start)
+                finished = time.monotonic()
+                log.info('Photo OCR chat=%s post=%s codes=%s elapsed=%.1fs queue=%.3fs publish=%.3fs telegram_message_id=%s',
+                         chat_id,key[1],len({c['code'] if isinstance(c,dict) else c for c in codes}),
+                         finished-start,start-queued_at,finished-send_started,published_id)
             except asyncio.CancelledError:raise
             except Exception as exc:
                 self.accepted.pop(key,None)
@@ -292,6 +310,7 @@ def make_engine():
 def main():
     # Cloud preprocessing stays in a disposable child, isolated from the bot.
     fallback_reason = ''
+    timings = {}
     masked_codes=json.loads(sys.argv[2]) if len(sys.argv)>2 else []
     case_names=json.loads(sys.argv[3]) if len(sys.argv)>3 else []
     if os.getenv('GROQ_API_KEY'):
@@ -302,13 +321,14 @@ def main():
                 print(json.dumps({'codes':codes,'backend':'groq-masked-suffix'}))
                 return
             from cloud_ocr import recognize
-            codes=recognize(sys.argv[1],os.environ['GROQ_API_KEY'])
-            print(json.dumps({'codes':codes,'backend':'groq-crops'}))
+            codes=recognize(sys.argv[1],os.environ['GROQ_API_KEY'],case_names,timings)
+            print(json.dumps({'codes':codes,'backend':'groq-crops','timings':timings}))
             return
         except Exception as exc:
             fallback_reason=type(exc).__name__+':'+(str(exc) if type(exc) is ValueError else str(getattr(exc,'status','')))
             print('Cloud OCR fallback: '+fallback_reason,file=sys.stderr)
     # Only the child imports the OCR models and image libraries.
+    started = time.monotonic()
     from PIL import Image
     import numpy as np
     from rapidocr_onnxruntime import RapidOCR
@@ -318,7 +338,9 @@ def main():
         picture.thumbnail((1600,1600))
         pixels=np.array(picture)[:,:,::-1].copy()
     engine=make_engine()
-    result={'codes':recognize_image(engine,pixels),'backend':'local','fallback_reason':fallback_reason}
+    codes = recognize_image(engine,pixels)
+    timings['local'] = round(time.monotonic() - started, 3)
+    result={'codes':codes,'backend':'local','fallback_reason':fallback_reason,'timings':timings}
     if sys.platform!='win32':
         import resource
         result['peak_rss_mb']=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1)

@@ -1,8 +1,40 @@
+import json
 import unittest
 from cloud_ocr import parse
 from promo_ocr import PhotoPromos
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
+
+
+class CloudRequestTests(unittest.TestCase):
+ def test_caption_names_skip_request_only_if_recognized_count_matches(self):
+  from cloud_ocr import recognize
+  codes = ['MD-ABCD-EFGH-IJKL', 'MD-MNOP-QRST-UVWX']
+  for names, expected_names, requests in [
+   (['Bandurka', 'Админ'], ['Bandurka', 'Админ'], 1),
+   (['Bandurka'], ['API case one', 'API case two'], 2),
+  ]:
+   with self.subTest(names=names):
+    session_context = MagicMock()
+    session = session_context.__aenter__.return_value
+    responses = [codes, ['API case one', 'API case two']]
+    contexts = []
+    for values in responses:
+     request_context = MagicMock()
+     response = MagicMock()
+     request_context.__aenter__.return_value = response
+     response.json = AsyncMock(
+      return_value={'choices': [{'message': {'content': json.dumps(values)}}]})
+     contexts.append(request_context)
+    session.post = MagicMock(side_effect=contexts)
+    timings = {}
+    with patch('cloud_ocr.prepare', return_value=(b'crops', b'original', 2)), patch(
+     'aiohttp.ClientSession', return_value=session_context):
+     items = recognize('unused.jpg', 'test-key', names, timings)
+    self.assertEqual(session.post.call_count, requests)
+    self.assertEqual([item['code'] for item in items], codes)
+    self.assertEqual([item['case'] for item in items], expected_names)
+    self.assertEqual('cases' in timings, requests == 2)
 
 class CloudTests(unittest.IsolatedAsyncioTestCase):
  def test_merges_split_glyph_runs_for_one_code_line(self):

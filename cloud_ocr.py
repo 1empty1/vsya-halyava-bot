@@ -3,7 +3,7 @@ import base64
 import io
 import json
 import re
-import urllib.request
+import time
 
 PATTERN = re.compile(r'MD-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}')
 
@@ -100,8 +100,12 @@ def promo_rows(rows, count):
         raise ValueError('No promo codes found')
     return codes
 
-def recognize(path,key):
+def recognize(path,key,caption_names=(),timings=None):
+    if timings is None:
+        timings = {}
+    started = time.monotonic()
     strips,original,count=prepare(path)
+    timings['prepare'] = round(time.monotonic() - started, 3)
     import asyncio
     import aiohttp
     def content(prompt, data, mime):
@@ -123,10 +127,19 @@ def recognize(path,key):
                     result=await response.json()
                     text=result['choices'][0]['message']['content'].strip()
                     return json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '',text))
-            codes=promo_rows(await request(content(code_prompt,strips,'image/png')), count)
+            async def timed_request(stage, parts):
+                started = time.monotonic()
+                try:
+                    return await request(parts)
+                finally:
+                    timings[stage] = round(time.monotonic() - started, 3)
+
+            codes=promo_rows(await timed_request('codes', content(code_prompt,strips,'image/png')), count)
             code_count=len(codes)
+            if len(caption_names) == code_count:
+                return [{'code': code, 'case': case} for code, case in zip(codes, caption_names)]
             try:
-                cases=await request(content(case_prompt.format(count=code_count),original,'image/jpeg'))
+                cases=await timed_request('cases', content(case_prompt.format(count=code_count),original,'image/jpeg'))
             except Exception:
                 cases=[]
             if isinstance(cases,list) and len(cases)==2*code_count and cases[:code_count]==cases[code_count:]:

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 notification = SimpleNamespace(notify=lambda **kwargs: None)
 import asyncio
 import hashlib
+import logging
 import re
 import time
 import sqlite3
@@ -1404,7 +1405,11 @@ async def start_scanners(msg_queue, runtime=None):
             text = telegram_message_text(event.message)
             post_id = event.message.id
             link_src, link_labels = inline_entity_links(event.message)
-            photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels)
+            if photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels):
+                logging.getLogger('promo-ocr').info(
+                    'Photo OCR received chat=%s post=%s age=%s lookup=%.3fs',
+                    event.chat_id, post_id, round(age, 3) if age is not None else 'unknown',
+                    time.monotonic() - received_at)
             magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id)
             dogdrop_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id)
             raffles_upgrader_matches = RAFFLES_UPGRADER_PATTERN.findall(text)
