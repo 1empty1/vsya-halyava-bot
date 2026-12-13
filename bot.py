@@ -1,5 +1,6 @@
 """Opt-in delivery of verified scanner posts from the existing Telegram feed."""
 import asyncio
+import feed
 import json
 import logging
 import os
@@ -18,13 +19,24 @@ log = logging.getLogger('halyava')
 FEED_HEADER = re.compile(r'^(?:🪄 (MagicDrop) · Промокоды|🎡 (BetBoom) · Колесо фрибетов|🎁 (MagicDrop|DogDrop|Caser|Upgrader) · Розыгрыш)\n')
 
 
+PAIR = '🎁 Розыгрыши\n'
+PROMO_HEADER = re.compile(r'^(?:🐸|🔓|🪄) (Jabka|MagicDrop) · (?:Промокоды|Код расшифрован)\n')
+
+
 def is_scanner_post(text):
+    if text.startswith(PAIR) or PROMO_HEADER.match(text):
+        return True
     if FEED_HEADER.match(text):
         return True
     return bool(re.search(r'^(?:🎁\s*РОЗЫГРЫШ\s*\||[^\w\n]*\b(?:TELEGRAM|TWITCH|VK)\s*\|)', text))
 
 
 def classify(text):
+    if text.startswith(PAIR):
+        return {'upgrader', 'caser'}
+    promo = PROMO_HEADER.match(text)
+    if promo:
+        return {promo[1].lower()}
     match = FEED_HEADER.match(text)
     if match:
         return {next(v for v in match.groups() if v).lower()}
@@ -60,6 +72,8 @@ class Store:
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
         ''')
 
+        if 'variants' not in {r[1] for r in self.db.execute('PRAGMA table_info(deliveries)')}:
+            self.db.execute('ALTER TABLE deliveries ADD COLUMN variants TEXT')
         columns = {r[1] for r in self.db.execute('PRAGMA table_info(users)')}
         for name, definition in [('banned','INTEGER NOT NULL DEFAULT 0'),('username',"TEXT NOT NULL DEFAULT ''"),('display_name',"TEXT NOT NULL DEFAULT ''")]:
             if name not in columns:
@@ -117,7 +131,7 @@ class Store:
             self.db.execute('DELETE FROM preferences WHERE user_id=?', (user_id,))
             self.db.execute("UPDATE deliveries SET state='cancelled' WHERE user_id=? AND state='pending'", (user_id,))
 
-    def enqueue(self, chat_id, message_id, categories):
+    def enqueue(self, chat_id, message_id, categories, variants=None):
         if not categories:
             return
         with self.db:
@@ -127,8 +141,8 @@ class Store:
             users = self.db.execute('SELECT id FROM users WHERE active=1 AND banned=0').fetchall()
             for user in users:
                 if self.preferences(user['id']) & categories:
-                    self.db.execute('INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories) VALUES(?,?,?,?)',
-                                    (user['id'], chat_id, message_id, json.dumps(sorted(categories))))
+                    self.db.execute('INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories,variants) VALUES(?,?,?,?,?)',
+                                    (user['id'], chat_id, message_id, json.dumps(sorted(categories)), json.dumps(variants,ensure_ascii=False) if variants else None))
 
     def pending(self):
         return self.db.execute("SELECT * FROM deliveries WHERE state='pending' AND due<=? ORDER BY id LIMIT 50", (time.time(),)).fetchall()
@@ -261,7 +275,25 @@ class Bot:
         # Source is a discussion group: never distribute ordinary participant messages.
         if message.get('from', {}).get('id') not in self.senders or not is_scanner_post(text):
             return
-        self.store.enqueue(chat['id'], message['message_id'], classify(text))
+        variants = None
+        if text.startswith(PAIR):
+            try:
+                variants = feed.personal_raffles(message)
+            except (KeyError, TypeError, ValueError):
+                log.warning('Incomplete raffle links in group message %s', message['message_id'])
+                return
+        self.store.enqueue(chat['id'], message['message_id'], classify(text), variants)
+
+    async def send_delivery(self, row):
+        if row['variants']:
+            variants = json.loads(row['variants'])
+            chosen = self.store.preferences(row['user_id']) & variants.keys()
+            if not chosen:
+                return
+            if len(chosen) == 1:
+                return await self.api('sendMessage', chat_id=row['user_id'], text=variants[next(iter(chosen))],
+                                      parse_mode='HTML', link_preview_options={'is_disabled': True})
+        return await self.api('copyMessage', chat_id=row['user_id'], from_chat_id=row['chat_id'], message_id=row['message_id'])
 
     async def deliveries(self):
         while True:
@@ -270,7 +302,7 @@ class Bot:
                     self.store.finish(row['id'], 'cancelled')
                     continue
                 try:
-                    await self.api('copyMessage', chat_id=row['user_id'], from_chat_id=row['chat_id'], message_id=row['message_id'])
+                    await self.send_delivery(row)
                     self.store.finish(row['id'], 'sent')
                 except APIError as exc:
                     if exc.code == 403:

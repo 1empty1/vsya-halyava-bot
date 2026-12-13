@@ -182,5 +182,19 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(task, return_exceptions=True)
 
 
+    async def test_two_raffles_one_message(self):
+        from telethon.extensions.html import parse
+        from bot import classify
+        text = 'ACTION КОЛЕСО UPGRADER -> https://raffles.upgrader.best/r/8U37RD | КОЛЕСО CASER -> https://raffles.caser.one/iceicell'
+        await self.scanner.event_message(self.event(text, 'iceicell'))
+        sent = self.scanner.tg_client.send_message
+        sent.assert_awaited_once()
+        body, entities = parse(sent.await_args.args[1])
+        self.assertEqual(classify(body), {'upgrader','caser'})
+        self.assertEqual(len([e for e in entities if hasattr(e,'url')]),3)
+        await self.scanner.event_message(self.event(text,'iceicell'))
+        sent.assert_awaited_once()
+
+
 if __name__ == '__main__':
     unittest.main()

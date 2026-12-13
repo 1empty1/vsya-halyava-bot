@@ -62,3 +62,42 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class CombinedDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pair_after_restart(self):
+        from feed import raffle_posts
+        from telethon.extensions.html import parse
+        items = [{'site':'Upgrader','url':'https://raffles.upgrader.best/r/abc'},
+                 {'site':'Caser','url':'https://raffles.caser.one/test'}]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'bot.db'
+            store = Store(path)
+            for uid, key in [(1,'upgrader'),(2,'caser'),(3,'upgrader'),(3,'caser'),(4,'dogdrop'),(5,'caser'),(5,'upgrader')]:
+                store.toggle(uid,key)
+            bot = Bot('fake',store,-100,[123])
+            for i, platform in enumerate(('TWITCH','TELEGRAM')):
+                raw, = raffle_posts(items,platform,'tester' if not i else '🔥 Тест & Ко','https://t.me/tester/1')
+                text, entities = parse(raw)
+                links = [dict(type='text_link',url=e.url,offset=e.offset,length=e.length) for e in entities if hasattr(e,'url')]
+                update = {'message':{'chat':{'id':-100,'type':'supergroup'},'message_id':i+1,'text':text,'entities':links,'from':{'id':123}}}
+                await bot.update(update)
+                await bot.update(update)
+            store.db.close()
+            store = Store(path)
+            bot = Bot('fake',store,-100,[123])
+            bot.api = AsyncMock()
+            store.toggle(5,'caser')
+            self.assertEqual(len(store.pending()),8)
+            for row in store.pending():
+                await bot.send_delivery(row)
+                call = bot.api.await_args
+                uid = row['user_id']
+                self.assertNotEqual(uid,4)
+                if uid==3:
+                    self.assertEqual(call.args[0],'copyMessage')
+                else:
+                    self.assertEqual(call.args[0],'sendMessage')
+                    self.assertIn(items[int(uid==2)]['url'],call.kwargs['text'])
+                    self.assertNotIn(items[int(uid!=2)]['url'],call.kwargs['text'])
+                    self.assertIn('https://t.me/tester/1' if row['message_id']==2 else 'https://twitch.tv/tester',call.kwargs['text'])
+            store.db.close()

@@ -41,14 +41,11 @@ def format_raffle_notification(raffle_id, raffle_data):
     raffle = raffle_data["raffle"]
     item = raffle.get("item") or {}
     item_name = item.get("marketName") or "Приз не указан"
-    state = "активен" if raffle.get("finishedAt") is None else "уже завершён"
+    from feed import anchor, escape
+    state = '🟢 Розыгрыш активен' if raffle.get("finishedAt") is None else '⚪ Розыгрыш завершён'
     url = CS2GOLD_RAFFLE_URL.format(raffle_id=raffle_id)
-    return (
-        f"🎉 Появился розыгрыш CS2Gold №{raffle_id}\n"
-        f"📊 Статус: {state}\n"
-        f"🎁 Приз: {item_name}\n"
-        f"🔗 {url}"
-    )
+    return (f"🟡 <b>CS2Gold №{raffle_id}</b>\n\n🎁 <b>{escape(item_name)}</b>\n{state}\n\n"
+            + anchor('Перейти к розыгрышу →', url))
 
 
 class CS2GoldRaffleMonitor:

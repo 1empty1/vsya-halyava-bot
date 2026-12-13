@@ -180,7 +180,7 @@ async def deliver(app):
                         store.finish(row['id'], 'cancelled')
                         continue
                     try:
-                        await app['bot'].api('copyMessage', chat_id=row['user_id'], from_chat_id=row['chat_id'], message_id=row['message_id'])
+                        await app['bot'].send_delivery(row)
                         store.finish(row['id'], 'sent')
                     except APIError as exc:
                         if exc.code == 403:

@@ -50,3 +50,25 @@ MD-Z5X6-1O7G-8FAI – Ядерный Кейс – 25 активаций сумм
             self.assertEqual(classify(body), {site.lower()})
             self.assertIn(url,[e.url for e in entities if isinstance(e,MessageEntityTextUrl)])
         self.assertEqual(parse_queue('old'), ('old',[]))
+
+    def test_terms(self):
+        import feed
+        text = 'Cache за 169р\n(депозит 850р за 2 дня)\nMD-7ALQ-WA4C-****\nНео Кейс за 279р\n(депозит 1400р за 2 дня)\nMD-WJ3F-RAZP-****'
+        self.assertEqual([feed.code_terms(text,c) for c in MD.findall(text)],['850 ₽ за 2 дня','1 400 ₽ за 2 дня'])
+        for line, name, terms in [('MAGICDROP: КЕЙС "ИЗИ НОЖ" (30$ за 2 дня)\nПРОМОКОД - MD-AAAA-BBBB-CCCC','ИЗИ НОЖ','30 $ за 2 дня'),
+                                  ('Мем на "PGL Major Singapore" - MD-AAAA-BBBB-**** (15 активаций / 500₽ депа)','PGL Major Singapore','500 ₽ · 15 активаций')]:
+            code=MD.search(line)[0]
+            self.assertEqual(magic_case(line,code,{})[0],name)
+            self.assertEqual(feed.code_terms(line,code),terms)
+        self.assertEqual(feed.conditions('+25 к депозиту, кейс за 169р'),('',''))
+        self.assertEqual(feed.conditions('25 активаций сумма депозита за 2 дня 2500 рублей'),('2 500 ₽ за 2 дня','25 активаций'))
+        self.assertEqual(feed.caption_terms('2) Кейс Ядерный (деп от 490 рублей за 2 дня, 20 активаций)','Ядерный'),'490 ₽ за 2 дня · 20 активаций')
+
+    def test_solutions_and_vk(self):
+        for site in ('Jabka','MagicDrop'):
+            for platform in ('TELEGRAM','VK'):
+                text,entities = parse(magic_post(platform,'A < B','https://t.me/example/1',[promo_block('ABC123','A & B')],site=site,solved=platform=='TELEGRAM'))
+                self.assertIn('A < B', text)
+                self.assertTrue(is_scanner_post(text))
+                self.assertEqual(classify(text),{site.lower()})
+                self.assertTrue(any(isinstance(e, MessageEntityCode) for e in entities))

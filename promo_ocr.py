@@ -214,7 +214,7 @@ class PhotoPromos:
             self.status['ocr_fallback_reason']=result.get('fallback_reason','')
             return result['codes']
 
-    async def publish(self,codes,post_id,username,title,chat_id=None,photos=None):
+    async def publish(self,codes,post_id,username,title,chat_id=None,photos=None,caption=""):
         records={c['code']:c.get('case','') for c in codes if isinstance(c,dict)}
         values=[c['code'] if isinstance(c,dict) else c for c in codes]
         new=list(dict.fromkeys(c for c in values if c not in self.seen))
@@ -225,7 +225,8 @@ class PhotoPromos:
         lines=[]
         for code in display:
             case_url=next((item.get('case_url','') for item in codes if isinstance(item,dict) and item.get('code')==code),'')
-            lines.append(feed.promo_block(code, records.get(code), case_url))
+            terms = feed.caption_terms(caption, records.get(code))
+            lines.append(feed.promo_block(code, records.get(code), case_url, terms=terms))
         text=feed.magic_post('TELEGRAM', title or username or chat_id, link, lines,
                              '📷 Распознано с картинки · Проверь 0/O и 1/I')
         if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
@@ -280,7 +281,7 @@ class PhotoPromos:
                 published_id = None
                 for attempt in range(3):
                     try:
-                        published_id = await self.publish(codes,key[1],username,title,chat_id,photos)
+                        published_id = await self.publish(codes,key[1],username,title,chat_id,photos,caption)
                         break
                     except asyncio.CancelledError:raise
                     except Exception:

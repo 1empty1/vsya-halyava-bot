@@ -615,6 +615,11 @@ def _extract_case_info(text, code):
                     link_end = min(link_end, pos)
             case_link = line[link_start:link_end].strip()
         break
+    case_name = case_name.strip(' —:-–')
+    if not re.fullmatch(r'[\w .«»\-]{2,55}', case_name) or re.search(r'https?://|подсказ|коммент', case_name, re.I):
+        case_name = ''
+    if case_link and not case_name:
+        case_name = case_label_for_link(case_link, {})
     return (case_name, case_link)
 CASE_URL_RE = re.compile('https?://(?:www\\.)?(?:jabka\\.to|magic-drop\\.win)/case/[^\\s)]+', re.IGNORECASE)
 
@@ -1150,9 +1155,9 @@ class TwitchScanner(commands.Bot):
                     notification.notify(title=f"🎁 РОЗЫГРЫШ ({raffle['site']})!", message=f"Канал: {channel.upper()}\n{raffle['url']}", app_name='Promo Scanner', timeout=5)
                 except Exception:
                     pass
-                if self.tg_client and TG_FORWARD_GROUP:
+            if self.tg_client and TG_FORWARD_GROUP:
+                for tg_msg in feed.raffle_posts(new_raffles, 'TWITCH', channel):
                     try:
-                        tg_msg = feed.raffle(raffle['site'], raffle['url'], "TWITCH", channel)
                         await self.tg_client.send_message(TG_FORWARD_GROUP, tg_msg, parse_mode='html', link_preview=False)
                     except Exception as e:
                         self.msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ РОЗЫГРЫША]: {e}\n')
@@ -1206,23 +1211,21 @@ class TwitchScanner(commands.Bot):
                 self.msg_queue.put(f'[TWITCH PROMO] delivery_blocked channel={channel} reason={reason}\n')
                 return
             if self.tg_client and TG_FORWARD_GROUP:
-                codes_formatted = '\n'.join([f'🔑 `{c}`' for c in new_codes])
                 current_month = time.strftime('%Y-%m')
-                site_header = ''
-                has_dast = any((len(c) == 9 and (not c.startswith('MD-')) for c in new_codes))
-                if has_dast:
-                    site_header = '🎯 **DAST.SKIN** (https://dast.skin)\n\n'
-                tg_msg = f'🎮 **TWITCH | {channel.upper()}**\n📺 https://twitch.tv/{channel}\n\n{site_header}{codes_formatted}{link_text}\n\n📝 Оригинал:\n```\n{text}\n```\n🔗 Логи: https://tv.supa.sh/logs?c={channel}&u={author}&d={current_month}'
-                mode = 'md'
-                if all(c.startswith('MD-') for c in new_codes):
-                    blocks = [feed.promo_block(c, *feed.magic_case(text, c, {}), decrypted_codes.get(c)) for c in new_codes]
-                    logs = f'https://tv.supa.sh/logs?c={channel}&u={author}&d={current_month}'
-                    tg_msg = feed.magic_post('TWITCH', channel, None, blocks, logs=logs)
-                    mode = 'html'
+                logs = f'https://tv.supa.sh/logs?c={channel}&u={author}&d={current_month}'
+                posts = []
+                for site, batch in feed.group_codes(new_codes, get_target_site):
+                    blocks = [feed.promo_block(c, *feed.magic_case(text, c, {}), decrypted_codes.get(c),
+                                               feed.code_terms(text, c)) if c.startswith('MD-')
+                              else feed.promo_block(c, resolved=decrypted_codes.get(c)) for c in batch]
+                    note = '🔓 Код расшифрован автоматически' if any(decrypted_codes.get(c,c)!=c for c in batch) else ''
+                    posts.append(feed.magic_post('TWITCH', channel, None, blocks, note, logs, site))
                 retry_delay = 1
                 while True:
                     try:
-                        result = await self.tg_client.send_message(TG_FORWARD_GROUP, tg_msg, parse_mode=mode, link_preview=False)
+                        while posts:
+                            result = await self.tg_client.send_message(TG_FORWARD_GROUP, posts[0], parse_mode='html', link_preview=False)
+                            posts.pop(0)
                         self.msg_queue.put(
                             f'[TWITCH PROMO] delivered channel={channel} '
                             f'telegram_message_id={getattr(result, "id", "unknown")} '
@@ -1300,8 +1303,13 @@ async def vk_scanner(msg_queue, tg_client):
                                         notify_promo('VK', channel, new_codes)
                                         if tg_client and TG_FORWARD_GROUP:
                                             try:
-                                                codes_formatted = '\n'.join([f'🔑 `{c}`' for c in new_codes])
-                                                tg_msg = f'🔥 **VK | {channel.upper()}**\n🎯 Сайт: {target_site}\n\n{codes_formatted}\n\n🔗 Пост: {post_link}\n\n📝 Оригинал:\n```\n{text}\n```'
+                                                site = 'Jabka' if str(channel).strip().lower() == JABKA_VK_DOMAIN else 'MagicDrop'
+                                                blocks = []
+                                                for code in new_codes:
+                                                    name, url = (feed.magic_case(text, code, {}) if site == 'MagicDrop'
+                                                                 else resolve_case_for_code(text, code, {}, {}, []))
+                                                    blocks.append(feed.promo_block(code, name, url, terms=feed.code_terms(text, code)))
+                                                tg_msg = feed.magic_post('VK', channel, post_link, blocks, site=site)
                                                 if photos:
                                                     try:
                                                         import io
@@ -1311,14 +1319,14 @@ async def vk_scanner(msg_queue, tg_client):
                                                                 photo_data = await photo_resp.read()
                                                                 photo_bytes = io.BytesIO(photo_data)
                                                                 photo_bytes.name = 'photo.jpg'
-                                                                await tg_client.send_file(TG_FORWARD_GROUP, file=photo_bytes, caption=tg_msg, force_document=False, attributes=[])
+                                                                await tg_client.send_file(TG_FORWARD_GROUP, file=photo_bytes, caption=tg_msg, parse_mode="html", force_document=False, attributes=[])
                                                             else:
-                                                                await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
+                                                                await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, parse_mode='html', link_preview=False)
                                                     except Exception as e:
                                                         msg_queue.put(f'[VK ФОТО ОШИБКА]: {e}\n')
-                                                        await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
+                                                        await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, parse_mode='html', link_preview=False)
                                                 else:
-                                                    await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
+                                                    await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, parse_mode='html', link_preview=False)
                                             except Exception as e:
                                                 msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ VK]: {e}\n')
                 except Exception as e:
@@ -1384,33 +1392,20 @@ async def start_scanners(msg_queue, runtime=None):
                     SEEN_PROMOS.add(code)
                 chat_ts = time.strftime('%H:%M:%S')
                 chat_name = chat_title or chat_username or str(event.chat_id)
-                author = getattr(event.message, 'post_author', None) or ''
                 for code in decrypted:
                     save_promo(code, chat_name, 'TELEGRAM', chat_ts)
                     msg_queue.put(f'🔥 [TELEGRAM | {chat_ts}] ЧАТ: {chat_name.upper()}\n💬 Код: {code}\n' + '-' * 60 + '\n')
                 notify_promo('TELEGRAM', chat_name, decrypted)
                 if TG_FORWARD_GROUP:
                     try:
-                        codes_lines = []
-                        for orig, dec in zip(chat_codes, decrypted):
-                            case_name, case_link = _extract_case_info(chat_links_src, orig)
-                            if orig != dec:
-                                line_text = f'🔑 {orig} → {dec}'
-                            else:
-                                line_text = f'🔑 {dec}'
-                            if case_name:
-                                line_text += f' - {case_name}'
-                            if case_link:
-                                line_text += f' ({case_link})'
-                            codes_lines.append(line_text)
-                        codes_block = '\n'.join(codes_lines)
-                        if chat_username:
-                            link_line = f'📢 https://t.me/{chat_username}/{msg_id}\n\n'
-                        else:
-                            link_line = '\n'
-                        author_line = f'👤 {author}\n\n' if author else ''
-                        chat_msg = f'✈️ **TELEGRAM | {chat_name.upper()}**\n{link_line}{author_line}{codes_block}\n\n📝 Оригинал:\n```\n{chat_text}\n```'
-                        await tg_client.send_message(TG_FORWARD_GROUP, chat_msg, link_preview=False)
+                        blocks = [feed.promo_block(dec, *_extract_case_info(chat_links_src, orig))
+                                  for orig, dec in zip(chat_codes, decrypted)]
+                        origin = feed.telegram_link(chat_username, event.chat_id, msg_id)
+                        note = '🔓 Код расшифрован автоматически' if decrypted != chat_codes else ''
+                        if any('*' in c or '?' in c for c in decrypted):
+                            note = feed.hint_note(chat_text)
+                        chat_msg = feed.magic_post('TELEGRAM', chat_name, origin, blocks, note, site='Jabka')
+                        await tg_client.send_message(TG_FORWARD_GROUP, chat_msg, parse_mode='html', link_preview=False)
                     except Exception as e:
                         msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ ЧАТА]: {e}\n')
             return
@@ -1418,8 +1413,7 @@ async def start_scanners(msg_queue, runtime=None):
             timing_log.info('RECEIVE chat=%s post=%s kind=%s age=%s lookup=%.3fs', event.chat_id, event.message.id, 'edit' if getattr(event.message, 'edit_date', None) else 'new', round(age, 3) if age is not None else 'unknown', time.monotonic() - received_at)
             text = telegram_message_text(event.message)
             post_id = event.message.id
-            origin = (f'https://t.me/{chat_username}/{post_id}' if chat_username else
-                      f'https://t.me/c/{str(event.chat_id)[4:]}/{post_id}' if str(event.chat_id).startswith('-100') else None)
+            origin = feed.telegram_link(chat_username, event.chat_id, post_id)
             link_src, link_labels = inline_entity_links(event.message)
             if photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels):
                 logging.getLogger('promo-ocr').info(
@@ -1501,9 +1495,9 @@ async def start_scanners(msg_queue, runtime=None):
                         notification.notify(title=f"🎁 РОЗЫГРЫШ ({raffle['site']})!", message=f"TG: {channel_name.upper()}\n{raffle['url']}", app_name='Promo Scanner', timeout=5)
                     except Exception:
                         pass
-                    if TG_FORWARD_GROUP:
+                if TG_FORWARD_GROUP:
+                    for tg_msg in feed.raffle_posts(new_raffles_tg, 'TELEGRAM', channel_name, origin):
                         try:
-                            tg_msg = feed.raffle(raffle['site'], raffle['url'], "TELEGRAM", channel_name, origin)
                             await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, parse_mode='html', link_preview=False)
                         except Exception as e:
                             msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ РОЗЫГРЫША TG]: {e}\n')
@@ -1599,42 +1593,28 @@ async def start_scanners(msg_queue, runtime=None):
                         forward_target = str(TG_FORWARD_GROUP).replace('@', '').lower()
                         if str(chat_id) != forward_target and str(chat_id).replace('-100', '') != forward_target:
                             ordered = [c for c in matches if c in new_codes or c in unresolved]
-                            if all(c.startswith('MD-') for c in ordered):
-                                blocks = [feed.promo_block(c, *_case_for(c), decrypted_codes.get(c)) for c in ordered]
-                                note = '💡 ' + feed.hint(text) if unresolved else ''
-                                tg_msg = feed.magic_post('TELEGRAM', display_name, origin, blocks, note)
+                            def site_for(c):
+                                return 'MAGIC DROP' if c.startswith('MD-') else 'JABKA'
+
+                            for site, batch in feed.group_codes(ordered, site_for):
+                                blocks = [feed.promo_block(c, *_case_for(c), decrypted_codes.get(c),
+                                                           feed.code_terms(text,c)) for c in batch]
+                                note = feed.hint_note(text) if any(c in unresolved for c in batch) else ''
+                                if any(decrypted_codes.get(c,c)!=c for c in batch):
+                                    note = (note + '\n🔓 Код расшифрован автоматически').strip()
+                                tg_msg = feed.magic_post('TELEGRAM', display_name, origin, blocks, note, site=site)
                                 await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, parse_mode='html', link_preview=False)
-                            else:
-                                codes_formatted_list = []
-                                for c in new_codes + unresolved:
-                                    code_line = f'🔑 `{c}`'
-                                    if c in decrypted_codes and decrypted_codes[c] != c:
-                                        code_line += f' → `{decrypted_codes[c]}`'
-                                    elif c in unresolved:
-                                        code_line += ' (' + feed.hint(text) + ')'
-                                    case_name, clean_link = _case_for(c)
-                                    if case_name:
-                                        code_line += f' - [{case_name}]({clean_link})' if clean_link else f' - {case_name}'
-                                    codes_formatted_list.append(code_line)
-                                codes_formatted = '\n'.join(codes_formatted_list)
-                                tg_link_str = f'📢 https://t.me/{chat_username}\n\n' if chat_username else '\n'
-                                show_link_text = link_text if not code_to_link else ''
-                                tg_msg = f'✈️ **TELEGRAM | {display_name.upper()}**\n{tg_link_str}{codes_formatted}{show_link_text}\n\n📝 Оригинал:\n```\n{text}\n```'
-                                await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
                             if unresolved and comments_client is not None:
 
                                 async def _send_resolved(resolved, votes_count):
                                     """Досыл расшифрованных кодов после подсказки из комментариев."""
-                                    lines = ['🔓 **Расшифровка из комментариев**', '']
-                                    for old_code, new_code in resolved:
-                                        line = f'🔑 `{old_code}` → `{new_code}`'
-                                        name, link = _case_for(old_code)
-                                        if name:
-                                            line += f' - [{name}]({link})' if link else f' - {name}'
-                                        lines.append(line)
-                                    lines.append('')
-                                    lines.append(f'📢 Пост: https://t.me/{chat_username}/{post_id}' if chat_username else '')
-                                    await tg_client.send_message(TG_FORWARD_GROUP, '\n'.join(lines), link_preview=False)
+                                    solutions = dict(resolved)
+                                    for site, batch in feed.group_codes(solutions, site_for):
+                                        blocks = [feed.promo_block(solutions[c], *_case_for(c),
+                                                                   terms=feed.code_terms(text,c)) for c in batch]
+                                        post = feed.magic_post('TELEGRAM', display_name, origin, blocks,
+                                                               '💬 Подсказка из комментариев', site=site, solved=True)
+                                        await tg_client.send_message(TG_FORWARD_GROUP, post, parse_mode='html', link_preview=False)
                                     done_ts = time.strftime('%H:%M:%S')
                                     for old_code, new_code in resolved:
                                         SEEN_PROMOS.add(old_code)
@@ -1661,7 +1641,7 @@ async def start_scanners(msg_queue, runtime=None):
     tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(supervise_platform('TWITCH', lambda: run_twitch_reader(twitch_bot), msg_queue)), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(supervise_platform('VK', lambda: vk_scanner(msg_queue, tg_client), msg_queue))]
     if runtime is not None and runtime.get('session') is not None:
         async def send_cs2gold_notification(message):
-            await tg_client.send_message(TG_FORWARD_GROUP, message, link_preview=False)
+            await tg_client.send_message(TG_FORWARD_GROUP, message, parse_mode='html', link_preview=False)
 
         raffle_monitor = CS2GoldRaffleMonitor(
             DB_PATH,
