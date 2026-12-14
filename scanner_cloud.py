@@ -1212,7 +1212,7 @@ class TwitchScanner(commands.Bot):
                 return
             if self.tg_client and TG_FORWARD_GROUP:
                 current_month = time.strftime('%Y-%m')
-                logs = f'https://tv.supa.sh/logs?c={channel}&u={author}&d={current_month}'
+                logs = f'https://lurkology.com/logs?c={channel}&u={author}&d={current_month}'
                 posts = []
                 for site, batch in feed.group_codes(new_codes, get_target_site):
                     blocks = [feed.promo_block(c, *feed.magic_case(text, c, {}), decrypted_codes.get(c),
@@ -1552,7 +1552,7 @@ async def start_scanners(msg_queue, runtime=None):
                         if not url and len(md_matches) == 1:
                             url = code_to_link.get(c)
                         if url:
-                            return title or case_label_for_link(url, link_labels), url.split('?')[0]
+                            return feed.magic_label(url, title or link_labels.get(url)), url.split('?')[0]
                         return title, None
                     raw_link = code_to_link.get(c)
                     if raw_link and link_labels.get(raw_link):

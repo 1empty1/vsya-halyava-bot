@@ -72,3 +72,22 @@ MD-Z5X6-1O7G-8FAI – Ядерный Кейс – 25 активаций сумм
                 self.assertTrue(is_scanner_post(text))
                 self.assertEqual(classify(text),{site.lower()})
                 self.assertTrue(any(isinstance(e, MessageEntityCode) for e in entities))
+
+    def test_jefree_deposit_is_not_the_case(self):
+        from feed import code_terms, title
+        url = 'https://magic-drop.win/case/team_spirit_dota'
+        deposit = 'Минимальная сумма депозита за 2 дня 500 рублей'
+        code = 'MD-MUW*-SIAP-JQFA'
+        source = f'{url}\n{deposit}\n{code} - Team Spirit DOTA\n* - цифра от 0-9'
+        self.assertIsNone(title(deposit))
+        for labels in ({}, {url: deposit}, {url: url}):
+            self.assertEqual(magic_case(source, code, labels), ('Team Spirit DOTA', url))
+        self.assertEqual(code_terms(source, code), '500 ₽ за 2 дня')
+
+    def test_links_without_labels_keep_their_own_codes(self):
+        a, b = 'MD-J763-6N1L-72F4', 'MD-BBBB-CCCC-DDDD'
+        url = 'https://magic-drop.win/case/'
+        text = f'{a} {url}bloody\n{b} {url}new_case'
+        self.assertEqual(magic_case(text, a, {}), ('Кровавый Кейс', url+'bloody'))
+        self.assertEqual(magic_case(text, b, {}), ('New case', url+'new_case'))
+        self.assertIn('href=', promo_block(b, None, url+'new_case'))

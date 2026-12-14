@@ -182,6 +182,18 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(task, return_exceptions=True)
 
 
+    async def test_vsevkusno_plain_case_url_and_logs(self):
+        from telethon.extensions.html import parse
+        url = 'https://magic-drop.win/case/bloody'
+        event = self.event('MD-J763-6N1L-72F4 ' + url, 'vsevkusno', 'vsevkusno')
+        with patch.object(self.module.time, 'strftime', return_value='2026-12'):
+            await self.scanner.event_message(event)
+        text, entities = parse(self.scanner.tg_client.send_message.await_args.args[1])
+        links = [e.url for e in entities if hasattr(e, 'url')]
+        self.assertIn('Кровавый Кейс', text)
+        self.assertIn(url, links)
+        self.assertIn('https://lurkology.com/logs?c=vsevkusno&u=vsevkusno&d=2026-12', links)
+
     async def test_two_raffles_one_message(self):
         from telethon.extensions.html import parse
         from bot import classify

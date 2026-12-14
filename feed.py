@@ -6,9 +6,29 @@ MD = re.compile(r'MD-[A-Z0-9*?]{4}(?:-[A-Z0-9*?]{4}){2}', re.I)
 CASE = re.compile(r'https?://(?:www\.)?magic-drop\.win/case/[\w-]+(?:\?[^\s)]+)?', re.I)
 
 
+# Verified labels from earlier MagicDrop posts. Unknown slugs stay readable and clickable.
+CASE_NAMES = {
+    'bloody': 'Кровавый Кейс', 'team_spirit_dota': 'Team Spirit DOTA',
+    'team_spirit_zhab': 'Жаб Жабыч', 'restricted': 'Запрещенное', 'nuclear': 'Ядерный',
+    'map_cache': 'Cache', 'neo': 'Нео', 'glove_formula': 'Формула Перчаток',
+    'desert_case': 'Пустынный Кейс', 'emperor': 'Императорский Кейс',
+    'map_cobblestone': 'Cobblestone', 'beast': 'Звериный', 'admin': 'Админ',
+}
+CONDITION = re.compile(r'\b(?:депозит\w*|деп(?:а|у|ом)?|активаци\w*|пополнени\w*|минимальн\w*|сумм[аы]|промокод\w*|услови[еяй])\b', re.I)
+
+
+def magic_label(url, label=None):
+    label = (label or '').strip()
+    if (label and len(label) <= 64 and not CONDITION.search(label) and '://' not in label
+            and label.lower() not in ('тут','здесь','ссылка','кейс','открыть','перейти','нажми')):
+        return label
+    slug = url.split('?',1)[0].rstrip('/').rsplit('/',1)[-1].lower()
+    return CASE_NAMES.get(slug) or re.sub(r'[_-]+',' ',slug).strip().capitalize() or 'Открыть кейс'
+
+
 def title(line):
     quoted = re.search(r'\b(?:кейс|мем на)\s*[«“"]([^"”»\n]{1,60})["»”]', line, re.I)
-    if quoted:
+    if quoted and not CONDITION.search(quoted[1]):
         return quoted[1].strip()
     line = CASE.sub('', line).replace('()', '').strip()
     line = re.sub(r'^[^\w]+|^\d+[.)]\s*', '', line).strip()
@@ -18,7 +38,7 @@ def title(line):
         return None
     head = re.sub(r'^(?:промо(?:код)?\s+на\s+)?кейс\s+|\s+кейс$', '', head.strip(' -'), flags=re.I)
     head = head.strip(' «»"“”')
-    if re.fullmatch(r'[^\W\d_][\w .-]{1,45}', head) and not re.search(
+    if not CONDITION.search(head) and re.fullmatch(r'[^\W\d_][\w .-]{1,45}', head) and not re.search(
             r'\b(?:депозит|деп|активаций|промо|промокод|кейс|пополнение|magic[\s-]*drop)\b', head, re.I):
         return head
     return None
@@ -35,17 +55,15 @@ def magic_case(text, code, labels):
     prior = [line for line in before[:-1] if line.strip()]
     if MD.search(text[:match.start()]) and prior and prior[0] == before[0]:
         prior.pop(0)
+    name = None
     for line in lines + prior[-3:][::-1]:
         links = CASE.findall(line)
+        name = name or title(line)
         if len(links) == 1:
             raw = links[0]
-            label = labels.get(raw, '').strip()
-            if label.lower() in ('тут','здесь','ссылка','кейс','открыть'):
-                label = ''
-            return label or title(line), raw
-        name = title(line)
-        if name:
-            return name, None
+            return magic_label(raw, labels.get(raw) or name), raw
+    if name:
+        return name, None
     return None, None
 
 
@@ -81,6 +99,8 @@ def raffle(site, url, platform, name, origin=None):
 
 
 def promo_block(code, name=None, url=None, resolved=None, terms=''):
+    if url and CASE.fullmatch(url):
+        name = magic_label(url, name)
     prefix = '📦 ' + anchor(name, url) + '\n' if name else ''
     line = '🔑 <code>' + escape(code) + '</code>'
     if resolved and resolved != code:
