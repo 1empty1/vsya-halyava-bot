@@ -375,6 +375,47 @@ class Admin:
         await self.app['scanner_checkpoint'].save(scanner)
         return [name for _, name, _ in updates]
 
+    async def join_invited_channel(self, invite, expected_title):
+        """Validate a free broadcast invite and keep only the resolved channel ID."""
+        from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+        from telethon.tl.functions.channels import GetParticipantRequest
+        from telethon.tl.types import ChatInviteAlready
+        client = self.app.get('scanner_telegram_client')
+        if client is None or not client.is_connected():
+            raise RuntimeError('Telegram reconnecting')
+        if not isinstance(invite, str) or not re.fullmatch(r'[A-Za-z0-9_-]{10,64}', invite):
+            raise ValueError('Bad invite')
+        preview = await client(CheckChatInviteRequest(invite))
+        channel = getattr(preview, 'chat', preview)
+        if (not expected_title or channel.title != expected_title or not getattr(channel, 'broadcast', False)
+                or getattr(preview, 'subscription_pricing', None) or getattr(preview, 'subscription_form_id', None)):
+            raise ValueError('Unexpected channel or paid invite')
+        if not isinstance(preview, ChatInviteAlready):
+            await client(ImportChatInviteRequest(invite))
+            preview = await client(CheckChatInviteRequest(invite))
+        if not isinstance(preview, ChatInviteAlready):
+            raise ValueError('Membership not confirmed')
+        channel = preview.chat
+        if not channel.broadcast or channel.title != expected_title:
+            raise ValueError('Unexpected channel')
+        await client(GetParticipantRequest(channel, 'me'))
+        db = self.app['scanner_store'].db
+        aliases = {str(channel.id), f'-100{channel.id}'}
+        if channel.username:
+            aliases.add(channel.username.lower())
+        for row in db.execute("SELECT name FROM channels WHERE platform='TELEGRAM'"):
+            if row[0].strip().lower().removeprefix('https://t.me/').strip('@/') in aliases:
+                name = row[0]
+                break
+        else:
+            name = str(channel.id)
+            with db:
+                db.execute("INSERT OR IGNORE INTO channels(name,platform) VALUES(?,'TELEGRAM')", (name,))
+        await self.app['scanner_checkpoint'].save(self.app['scanner_store'])
+        self.app['scanner_status']['telegram_total'] = db.execute(
+            "SELECT count(*) FROM channels WHERE platform='TELEGRAM'").fetchone()[0]
+        return {'channel': name, 'member': True}
+
     async def apply(self, row):
         scanner = self.app.get('scanner_store')
         if scanner is None:

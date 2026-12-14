@@ -285,6 +285,16 @@ def make_app():
         body = await request.json()
         if not isinstance(body, dict) or body.get('platform') not in ('TELEGRAM', 'TWITCH') or not isinstance(body.get('name'), str):
             raise web.HTTPBadRequest()
+        if body['platform'] == 'TELEGRAM' and body['name'].startswith('https://t.me/+'):
+            from telethon import errors
+            try:
+                result = await asyncio.wait_for(request.app['bot'].admin.join_invited_channel(
+                    body['name'].removeprefix('https://t.me/+'), body.get('expected_title')), 60)
+                return web.json_response(result, headers={'Cache-Control':'no-store'})
+            except errors.FloodWaitError as exc:
+                return web.json_response({'error':'FloodWait', 'seconds':exc.seconds}, status=429)
+            except (errors.RPCError, ValueError) as exc:
+                return web.json_response({'error':type(exc).__name__}, status=422)
         try:
             name = normalize_channel(body['name'], body['platform'])
         except ValueError:

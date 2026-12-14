@@ -18,6 +18,28 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
             self.admin.app['scanner_store'].db.close()
         self.store.db.close()
         self.tmp.cleanup()
+    async def test_private_invite_checks_title_type_price_and_membership(self):
+        from types import SimpleNamespace
+        from telethon.tl.types import ChatInviteAlready
+        scanner = Store(Path(self.tmp.name)/'invite.db')
+        scanner.db.execute('CREATE TABLE channels(name TEXT,platform TEXT)')
+        client = AsyncMock()
+        client.is_connected = lambda: True
+        self.admin.app.update(scanner_store=scanner, scanner_telegram_client=client,
+                              scanner_checkpoint=AsyncMock(), scanner_status={})
+        join = self.admin.join_invited_channel
+        for title,broadcast,price in [('Wrong',True,None),('Test',False,None),('Test',True,1)]:
+            client.return_value = SimpleNamespace(title=title, broadcast=broadcast, subscription_pricing=price)
+            with self.assertRaises(ValueError):
+                await join('ExampleToken', 'Test')
+        self.assertEqual(client.await_count,3)
+        channel = SimpleNamespace(title='Test', broadcast=True, id=12345678, username=None)
+        member = ChatInviteAlready(channel)
+        client.side_effect = [channel, None, member, None, member, None]
+        for _ in range(2):
+            self.assertEqual(await join('ExampleToken', 'Test'), {'member':True,'channel':'12345678'})
+        self.assertEqual(scanner.db.execute('SELECT count(*) FROM channels').fetchone()[0],1)
+
     async def test_non_admin_cannot_enqueue(self):
         await self.bot.update({'message': {'message_id': 1, 'from': {'id': 2}, 'chat': {'id': 2, 'type': 'private'}, 'text': '/addtg example'}})
         self.assertEqual(self.admin.jobs(), [])
