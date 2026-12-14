@@ -40,6 +40,29 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await join('ExampleToken', 'Test'), {'member':True,'channel':'12345678'})
         self.assertEqual(scanner.db.execute('SELECT count(*) FROM channels').fetchone()[0],1)
 
+    async def test_invite_checks_channel_and_dialog_when_membership_is_hidden(self):
+        from types import SimpleNamespace
+        from telethon import errors
+        from telethon.tl.types import ChatInviteAlready, InputPeerChannel
+        scanner = Store(Path(self.tmp.name)/'private.db')
+        scanner.db.execute('CREATE TABLE channels(name TEXT,platform TEXT)')
+        client = AsyncMock()
+        client.is_connected = lambda: True
+        client.get_input_entity.return_value = InputPeerChannel(12345678, 101)
+        self.admin.app.update(scanner_store=scanner, scanner_telegram_client=client,
+                              scanner_checkpoint=AsyncMock(), scanner_status={})
+        channel = SimpleNamespace(title='Test', broadcast=True, id=12345678, username=None, left=False)
+        for dialogs in ([], [SimpleNamespace(peer=SimpleNamespace(channel_id=12345678))]):
+            client.side_effect = [ChatInviteAlready(channel),errors.UserNotParticipantError(None),
+                                  SimpleNamespace(chats=[channel]),SimpleNamespace(dialogs=dialogs)]
+            check = self.admin.join_invited_channel('ExampleToken', 'Test')
+            if dialogs:
+                self.assertTrue((await check)['member'])
+            else:
+                with self.assertRaises(ValueError):
+                    await check
+                self.assertEqual(scanner.db.execute('SELECT count(*) FROM channels').fetchone()[0],0)
+
     async def test_non_admin_cannot_enqueue(self):
         await self.bot.update({'message': {'message_id': 1, 'from': {'id': 2}, 'chat': {'id': 2, 'type': 'private'}, 'text': '/addtg example'}})
         self.assertEqual(self.admin.jobs(), [])

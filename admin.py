@@ -390,7 +390,7 @@ class Admin:
         if (not expected_title or channel.title != expected_title or not getattr(channel, 'broadcast', False)
                 or getattr(preview, 'subscription_pricing', None) or getattr(preview, 'subscription_form_id', None)):
             raise ValueError('Unexpected channel or paid invite')
-        if not isinstance(preview, ChatInviteAlready):
+        if not isinstance(preview, ChatInviteAlready) or getattr(channel, 'left', False):
             await client(ImportChatInviteRequest(invite))
             preview = await client(CheckChatInviteRequest(invite))
         if not isinstance(preview, ChatInviteAlready):
@@ -398,7 +398,21 @@ class Admin:
         channel = preview.chat
         if not channel.broadcast or channel.title != expected_title:
             raise ValueError('Unexpected channel')
-        await client(GetParticipantRequest(channel, 'me'))
+        try:
+            await client(GetParticipantRequest(channel, 'me'))
+        except errors.UserNotParticipantError:
+            # Hidden participant lists can make the participant lookup inconclusive.
+            # Confirm both the channel flags and this account's channel dialog.
+            from telethon.tl.functions.channels import GetChannelsRequest
+            from telethon.tl.functions.messages import GetPeerDialogsRequest
+            from telethon.tl.types import InputDialogPeer
+            peer = await client.get_input_entity(channel)
+            current = (await client(GetChannelsRequest([peer]))).chats[0]
+            if getattr(current, 'left', True) or not getattr(current, 'broadcast', False):
+                raise ValueError('No active membership')
+            dialogs = await client(GetPeerDialogsRequest([InputDialogPeer(peer)]))
+            if not any(getattr(d.peer, 'channel_id', None) == channel.id for d in dialogs.dialogs):
+                raise ValueError('No channel dialog')
         db = self.app['scanner_store'].db
         aliases = {str(channel.id), f'-100{channel.id}'}
         if channel.username:
