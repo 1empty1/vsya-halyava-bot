@@ -2,9 +2,10 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import dashboard
+import partner_catalog
 from admin import Admin
 from bot import Bot, Store
 from magic_giveaways import GiveawayQueue
@@ -47,6 +48,42 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('2 / 2', str(await self.click('brand:BetBoom:1')))
         self.assertNotIn('📡 Источники', (await self.click('view:1'))['text'])
         self.assertIn('📡 Источники', (await self.click('view:0'))['text'])
+
+    async def test_partner_groups(self):
+        self.db.executemany("INSERT INTO channels VALUES(?,'TWITCH')",
+                            [(f'new_{i:02}',) for i in range(11)] + [(' #NEW_00 ',)])
+        self.db.execute("INSERT INTO channels VALUES('other','TELEGRAM')")
+        menu = await self.click('partners')
+        self.assertIn('Всего в сканере — <b>23</b>', menu['text'])
+        self.assertIn('Без категории · 11', str(menu))
+        self.assertNotIn('SkinBoost', str(menu))
+        page = await self.click('brand:unknown:1')
+        self.assertIn('new_10', page['text'])
+        self.assertIn('adm:brand:unknown:1', str(page['reply_markup']))
+        self.db.execute("DELETE FROM channels WHERE name='new_10'")
+        self.assertIn('Без категории · 10', str(await self.click('partners')))
+
+    async def test_partner_refresh(self):
+        self.db.execute("DELETE FROM channels")
+        self.db.execute("INSERT INTO channels VALUES('fresh','TWITCH')")
+        session = MagicMock()
+        response = session.post.return_value.__aenter__.return_value
+        response.raise_for_status = MagicMock()
+        user = {'login':'Fresh', 'description':'upg.gg/x https://caser.gg.fake.com',
+                'panels':[{'linkURL':'https://www.caser.one/test'}]}
+        response.json.return_value = [{'data':{'user':user}}]
+        await partner_catalog.refresh(self.db, session)
+        await partner_catalog.refresh(self.db, session)
+        session.post.assert_called_once()
+        self.db.execute('UPDATE partner_profiles SET checked=0')
+        response.json.return_value = [{'errors':[{}]}]
+        await partner_catalog.refresh(self.db, session)
+        groups = partner_catalog.catalog(self.db)
+        self.assertEqual(groups['Upgrader'], ['fresh'])
+        self.assertEqual(groups['Caser'], ['fresh'])
+        self.assertEqual(groups['unknown'], [])
+        self.assertIn('С известными сайтами — <b>1</b>', (await self.click('partners'))['text'])
+        self.assertEqual(partner_catalog.classify({'description':'caser.gg.fake.com skinboost.gg'}), set())
 
     async def test_unauthorized(self):
         self.assertTrue((await self.click('stats',2))['show_alert'])

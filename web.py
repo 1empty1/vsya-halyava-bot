@@ -276,7 +276,13 @@ def make_app():
             raise web.HTTPServiceUnavailable()
         channels = [dict(r) for r in scanner.db.execute('SELECT id,name,platform FROM channels ORDER BY id')]
         jobs = [dict(r) for r in request.app['store'].db.execute('SELECT id,action,platform,name,state,result FROM admin_jobs ORDER BY id DESC LIMIT 30')]
-        return web.json_response({'channels': channels, 'jobs': jobs}, headers={'Cache-Control':'no-store'})
+        from partner_catalog import catalog
+        payload = {'channels': channels, 'jobs': jobs, 'partners': catalog(scanner.db)}
+        if scanner.db.execute("SELECT 1 FROM sqlite_master WHERE name='partner_profiles'").fetchone():
+            payload['profiles_checked'] = scanner.db.execute(
+                "SELECT COUNT(*) FROM partner_profiles WHERE checked > strftime('%s','now')-86400"
+            ).fetchone()[0]
+        return web.json_response(payload, headers={'Cache-Control':'no-store'})
     app.router.add_get('/admin/channels-audit', channels_audit)
     async def channel_add(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):

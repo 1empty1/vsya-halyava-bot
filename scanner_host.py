@@ -94,13 +94,16 @@ async def start(app):
                 log.warning('Scanner checkpoint retry: %s', type(exc).__name__)
             await asyncio.sleep(30)
 
+    from partner_catalog import worker
+    app['partner_worker'] = asyncio.create_task(worker(store.db, app['session']))
     app['scanner_runner'] = asyncio.create_task(run())
     app['scanner_saver'] = asyncio.create_task(persist())
 
 async def stop(app):
-    for name in ('scanner_runner','scanner_saver'):
-        app[name].cancel()
-    await asyncio.gather(app['scanner_runner'],app['scanner_saver'],return_exceptions=True)
+    tasks = [app[key] for key in ('scanner_runner', 'scanner_saver', 'partner_worker')]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     try:
         await app['scanner_checkpoint'].save(app['scanner_store'])
     finally:

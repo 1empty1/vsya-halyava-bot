@@ -199,7 +199,7 @@ class Admin:
         self.set_ui(owner,{})
         if action in dashboard.SCREENS:
             await self.panel(owner,action,mid)
-        elif action=='brand' and len(parts)==4 and parts[2] in dashboard.BRANDS and re.fullmatch(r'[0-9]{1,4}',parts[3]):
+        elif action=='brand' and len(parts)==4 and parts[2] in dashboard.GROUPS and re.fullmatch(r'[0-9]{1,4}',parts[3]):
             await self.panel(owner,'partners',mid,parts[2],int(parts[3]))
         elif action=='view' and len(parts)==3 and parts[2] in ('0','1'):
             self.bot.store.set(f'compact:{owner}',parts[2])

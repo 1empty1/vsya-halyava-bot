@@ -1,13 +1,11 @@
 """Owner-only inline views. Read the local checkpoint databases, never remote APIs."""
-import json
 from datetime import datetime, timedelta
 from html import escape
-from pathlib import Path
+from partner_catalog import BRANDS, GROUPS, UNKNOWN, catalog as partner_groups
 
 from promo_ocr import OCR_CHANNELS
 from scanner_stats import MSK, summary
 
-BRANDS = json.loads(Path(__file__).with_name('partners.json').read_text())
 SITES = {'magic': 'MagicDrop', 'dogdrop': 'DogDrop', 'betboom': 'BetBoom',
          'caser': 'Caser', 'upgrader': 'Upgrader', 'cs2gold': 'CS2Gold'}
 SCREENS = {'home', 'sources', 'stats', 'yesterday', 'diag', 'ocr', 'raffles', 'partners', 'settings'}
@@ -26,18 +24,24 @@ def card(title, *lines):
 
 
 def partners(db, b, brand, page, live):
-    tracked = {r[0].lower().lstrip('#@') for r in db.execute("SELECT name FROM channels WHERE platform='TWITCH'")} if db else set()
-    catalog = {key: sorted(tracked.intersection(names)) for key, names in BRANDS.items()}
+    if db is None:
+        return '🔎 <b>Партнёры Twitch</b>\n\nБаза сканера пока недоступна.', []
+    catalog = partner_groups(db)
     if brand not in catalog:
-        buttons = [b(f'{key} · {len(names)}', f'brand:{key}:0') for key, names in catalog.items()]
-        count = len(set().union(*catalog.values()))
-        return (f'🔎 <b>Партнёры Twitch</b>\n\nВ базе <b>{count}</b> каналов с баннерами из проверки 13.12.2026. '
-                'У одного стримера может быть несколько сайтов.\n\nВыбери сайт, чтобы открыть список.',
-                [buttons[i:i+2] for i in range(0, len(buttons), 2)])
+        buttons = [b(f'{key} · {len(catalog[key])}', f'brand:{key}:0') for key in BRANDS]
+        rows = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
+        unknown = len(catalog[UNKNOWN])
+        rows.append([b(f'Без категории · {unknown}', f'brand:{UNKNOWN}:0')])
+        total = len(set().union(*catalog.values()))
+        return (f'🔎 <b>Партнёры Twitch</b>\n\nВсего в сканере — <b>{total}</b>\n'
+                f'С известными сайтами — <b>{total-unknown}</b>\nБез категории — <b>{unknown}</b>\n\n'
+                'Учитываются ссылки в профилях, постах и чатах, в том числе прошлые. '
+                'Один канал может встречаться у нескольких сайтов.', rows)
+    title = 'Без категории' if brand == UNKNOWN else brand
     names = catalog[brand]
     pages = max(1, (len(names)+9)//10)
     page = min(page, pages-1)
-    links = [f'{"🟢" if name in live else "▫️"} <a href="https://www.twitch.tv/{name}">{name}</a>'
+    links = [f'{"🟢" if name in live else "▫️"} <a href="https://www.twitch.tv/{escape(name)}">{escape(name)}</a>'
              for name in names[page*10:page*10+10]]
     nav = []
     if page:
@@ -45,7 +49,7 @@ def partners(db, b, brand, page, live):
     nav.append(b(f'{page+1} / {pages}', f'brand:{brand}:{page}'))
     if page+1 < pages:
         nav.append(b('›', f'brand:{brand}:{page+1}'))
-    return (f'🔎 <b>{brand} · {len(names)}</b>\n🟢 В эфире по последней проверке\n\n'
+    return (f'🔎 <b>{title} · {len(names)}</b>\n🟢 В эфире по последней проверке\n\n'
             + ('\n'.join(links) or 'Нет каналов в базе.'), [nav, [b('‹ Все сайты', 'partners')]])
 
 
@@ -150,7 +154,7 @@ def render(admin, owner, screen, brand=None, page=0):
         text = '⚙️ <b>Настройки</b>\n\nВид главного экрана меняется только для тебя. Личные подписки не влияют на общую ленту.'
         rows = [[b(('' if compact else '✓ ')+'Подробно','view:0'),b(('✓ ' if compact else '')+'Кратко','view:1')],
                 [b('🔔 Мои подписки','subscriptions'),b('🕘 Операции','jobs')]]
-    refresh = f'brand:{brand}:{page}' if brand in BRANDS else screen
+    refresh = f'brand:{brand}:{page}' if brand in GROUPS else screen
     footer = [b('‹ Меню','home')] if screen != 'home' else []
     footer.append(dict(b('↻ Обновить',refresh), style='primary'))
     rows.append(footer)
