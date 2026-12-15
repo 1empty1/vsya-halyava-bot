@@ -179,7 +179,7 @@ RAFFLES_UPGRADER_USERNAME_PATTERN = re.compile('(?:https?://)?raffles\\.upgrader
 RAFFLES_CASER_PATTERN = re.compile('(?:https?://)?raffles\\.caser\\.[a-z]{2,}/([\\w\\-]+)', re.IGNORECASE)
 ANY_UPGRADER_RAFFLE = re.compile('(?:https?://)?(?:[\\w\\-]+\\.)*upgrader\\.[a-z]{2,}/r/[A-Z0-9]+', re.IGNORECASE)
 ANY_UPGRADER_RAFFLE_USERNAME = re.compile('(?:https?://)?raffles\\.upgrader\\.[a-z]{2,}/[a-z0-9_]+', re.IGNORECASE)
-ANY_CASER_RAFFLE = re.compile('(?:https?://)?raffles\\.caser\\.[a-z]{2,}/[\\w\\-]+', re.IGNORECASE)
+ANY_CASER_RAFFLE = re.compile(r'(?:https?://)?raffles\.caser\.[a-z]{2,}/[\w\-]+(?:/r/[\w-]+)?', re.IGNORECASE)
 TWITCH_TOKEN = os.environ['TWITCH_TOKEN']
 TG_API_ID = int(os.environ['TG_API_ID'])
 TG_API_HASH = os.environ['TG_API_HASH']
@@ -363,7 +363,11 @@ def save_raffle(channel, site, raffle_url, raffle_id):
     """
     if site == 'betboom':
         return save_betboom_raffle(channel, raffle_url, raffle_id)
+    from youtube_monitor import other_source
     conn = sqlite3.connect(DB_PATH)
+    if other_source(conn, raffle_url):
+        conn.close()
+        return False
     c = conn.cursor()
     timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
     c.execute('SELECT id, last_seen, message_count FROM raffles WHERE channel=? AND site=? AND raffle_id=? ORDER BY id DESC LIMIT 1', (channel, site, raffle_id))
@@ -1640,13 +1644,18 @@ async def start_scanners(msg_queue, runtime=None):
 
     tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(supervise_platform('TWITCH', lambda: run_twitch_reader(twitch_bot), msg_queue)), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(supervise_platform('VK', lambda: vk_scanner(msg_queue, tg_client), msg_queue))]
     if runtime is not None and runtime.get('session') is not None:
-        async def send_cs2gold_notification(message):
+        async def send_group_notification(message):
             await tg_client.send_message(TG_FORWARD_GROUP, message, parse_mode='html', link_preview=False)
+
+        from youtube_monitor import Monitor
+        youtube = Monitor(runtime['scanner_store'].db, runtime['session'], send_group_notification,
+                          save_giveaways, msg_queue.status)
+        tasks.append(asyncio.create_task(youtube.run(), name='youtube-raffles'))
 
         raffle_monitor = CS2GoldRaffleMonitor(
             DB_PATH,
             lambda raffle_id: fetch_cs2gold_raffle(runtime['session'], raffle_id),
-            send_cs2gold_notification,
+            send_group_notification,
             persist_state=save_giveaways,
         )
         tasks.append(asyncio.create_task(

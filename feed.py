@@ -84,6 +84,8 @@ def anchor(label, url):
 
 def source(platform, name, url=None):
     name = ' '.join(str(name).split())
+    if platform == 'YOUTUBE':
+        return '🔴 YouTube · ' + anchor(name, url)
     if platform == 'VK':
         return '🔵 VK · ' + anchor(name, 'https://vk.com/' + name if re.fullmatch(r'[\w.\-]+',name) else url)
     if platform == 'TWITCH':
