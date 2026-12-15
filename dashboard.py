@@ -6,7 +6,7 @@ from partner_catalog import BRANDS, GROUPS, UNKNOWN, catalog as partner_groups
 from promo_ocr import OCR_CHANNELS
 from scanner_stats import MSK, summary
 
-SITES = {'magic': 'MagicDrop', 'dogdrop': 'DogDrop', 'betboom': 'BetBoom',
+SITES = {'magic': 'MagicDrop', 'dogdrop': 'DogDrop', '100skins': '100Skins', 'betboom': 'BetBoom',
          'caser': 'Caser', 'upgrader': 'Upgrader', 'cs2gold': 'CS2Gold'}
 SCREENS = {'home', 'sources', 'stats', 'yesterday', 'diag', 'ocr', 'raffles', 'partners', 'settings'}
 STATES = {'online': 'в сети', 'connected': 'в сети', 'starting': 'запуск', 'ready': 'готов',

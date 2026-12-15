@@ -1,4 +1,4 @@
-"""Permanent cross-platform DogDrop giveaway deduplication and delivery."""
+"""Permanent cross-platform DogDrop and 100Skins giveaway deduplication and delivery."""
 import asyncio
 import logging
 import re
@@ -30,6 +30,30 @@ def extract(text):
     return list(found.items())
 
 
+SKINS_URL = re.compile(
+    r"(?<![\w./@=-])(?:https?://)?(?:[a-z0-9][a-z0-9-]{0,62}\.)*100skins?\."
+    r"(?:(?:co|com|net|org|go|game)\.[a-z]{2}|[a-z]{2,63}|xn--[a-z0-9-]{2,59})/"
+    r"(?:[a-z]{2}(?:-[a-z]{2})?/)?raffles/"
+    r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
+    r"(?=/?(?:$|[?#\s<>\"'\])}*!,;:]|\.(?!\w)|[^\x00-\x7f]))",
+    re.I | re.ASCII,
+)
+
+
+def extract_skins(text):
+    found = {}
+    for match in SKINS_URL.finditer(text or ''):
+        uid = match[1].lower()
+        found.setdefault(uid, 'https://' + match[0].split('://')[-1].lower())
+    return list(found.items())
+
+
+def telegram_buttons(message):
+    rows = getattr(getattr(message, 'reply_markup', None), 'rows', None) or []
+    return ' '.join(getattr(button, 'url', None) or ''
+                    for row in rows for button in row.buttons)
+
+
 class GiveawayQueue:
     def __init__(self, path):
         self.path = path
@@ -41,16 +65,21 @@ class GiveawayQueue:
     def enqueue(self, text, platform, source, origin=None):
         import feed
         from scanner_stats import record
+        # Preserve legacy DogDrop keys. A colon cannot occur in a DogDrop ID.
+        entries = [('DogDrop', uid, url) for uid, url in extract(text)]
+        entries.extend(('100Skins', '100skins:' + uid, url) for uid, url in extract_skins(text))
+        if not entries:
+            return 0
         added = 0
         with closing(sqlite3.connect(self.path)) as db, db:
-            for giveaway_id, url in extract(text):
-                message = feed.raffle('DogDrop', url, platform, source, origin)
+            for site, giveaway_id, url in entries:
+                message = feed.raffle(site, url, platform, source, origin)
                 inserted = db.execute(
                     'INSERT OR IGNORE INTO dogdrop_giveaways(id,url,message,random_id) VALUES(?,?,?,?)',
                     (giveaway_id, url, message, secrets.randbits(63)),
                 ).rowcount
                 added += inserted
-                record(db, 'raffle' if inserted else 'repeat', 'dogdrop')
+                record(db, 'raffle' if inserted else 'repeat', site.lower())
         return added
 
     async def deliver_one(self, send, save):

@@ -43,7 +43,7 @@ MD-Z5X6-1O7G-8FAI – Ядерный Кейс – 25 активаций сумм
 
     def test_raffle_links_and_routing(self):
         url = 'https://dogdrop.io/?g=abcd'
-        for site in ('MagicDrop','DogDrop','Upgrader','Caser','BetBoom'):
+        for site in ('MagicDrop','DogDrop','100Skins','Upgrader','Caser','BetBoom'):
             raw = raffle(site,url,'TWITCH','magicdrop')
             body, entities = parse(raw) if site == 'BetBoom' else parse_queue(raw)
             self.assertTrue(is_scanner_post(body))

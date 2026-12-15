@@ -1,10 +1,11 @@
 import ast
+from types import SimpleNamespace
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from dogdrop_giveaways import extract, GiveawayQueue
+from dogdrop_giveaways import extract, GiveawayQueue, extract_skins, telegram_buttons
 
 
 class DogdropGiveawayTests(unittest.IsolatedAsyncioTestCase):
@@ -14,6 +15,43 @@ class DogdropGiveawayTests(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    async def test_skins_across_sites_sources_and_restarts(self):
+        from bot import Store, classify, is_scanner_post
+        from feed import parse_queue
+        uid = '33e8572e-80b8-43de-a9d5-cebd7928506e'
+        url = 'https://100skins.com/ru/raffles/' + uid
+        mirror = 'https://100skins.gg/raffles/' + uid.upper() + '?utm=abc'
+        button = SimpleNamespace(url=url)
+        markup = SimpleNamespace(rows=[SimpleNamespace(buttons=[button, SimpleNamespace()])])
+        links = telegram_buttons(SimpleNamespace(reply_markup=markup))
+        queue = GiveawayQueue(self.path)
+        self.assertEqual(queue.enqueue(links + ' ' + mirror, 'TELEGRAM', 'foo'), 1)
+        send, save = AsyncMock(), AsyncMock()
+        self.assertTrue(await queue.deliver_one(send, save))
+        text, entities = parse_queue(send.await_args.args[0])
+        self.assertTrue(is_scanner_post(text))
+        self.assertEqual(classify(text), {'100skins'})
+        self.assertIn(url, [getattr(e,'url',None) for e in entities])
+        queue = GiveawayQueue(self.path)
+        self.assertEqual(queue.enqueue(mirror, 'TWITCH', 'bar'), 0)
+        self.assertFalse(await queue.deliver_one(send, save))
+        other = 'promo.100skin.best/en/raffles/' + uid[:-1] + '1'
+        self.assertEqual(queue.enqueue(other + ' https://dogdrop.io/?g=' + uid, 'TWITCH', 'bar'), 2)
+        store = Store(':memory:')
+        self.addCleanup(store.db.close)
+        self.assertNotIn('100skins', store.preferences(1))
+        store.toggle(1, '100skins')
+        self.assertIn('100skins', store.preferences(1))
+
+    def test_skins_mirrors_and_non_raffle_links(self):
+        uid = '33e8572e-80b8-43de-a9d5-cebd7928506e'
+        for host in ('100skins.vip', 'www.100skins.co.uk', '100skin.sh', 'ru.100skins.xyz'):
+            url = 'https://' + host + '/raffles/' + uid
+            self.assertEqual(extract_skins('(' + url + '/?a=1)'), [(uid,url)])
+        for host in ('evil100skins.com', '100skins.gg.evil', 'example.com'):
+            self.assertFalse(extract_skins('https://' + host + '/raffles/' + uid))
+        self.assertFalse(extract_skins('100skin.sh/tried 100skins.com/raffles/' + uid + 'x'))
 
     def test_extracts_unique_ids_from_only_the_exact_dogdrop_domain(self):
         url = 'https://dogdrop.io/?g=4x4itq3e'

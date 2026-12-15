@@ -1352,7 +1352,7 @@ async def start_scanners(msg_queue, runtime=None):
     from magic_giveaways import GiveawayQueue
     magic_giveaways = GiveawayQueue(DB_PATH)
     twitch_bot.magic_giveaways = magic_giveaways
-    from dogdrop_giveaways import GiveawayQueue as DogdropGiveawayQueue
+    from dogdrop_giveaways import GiveawayQueue as DogdropGiveawayQueue, telegram_buttons
     dogdrop_giveaways = DogdropGiveawayQueue(DB_PATH)
     twitch_bot.dogdrop_giveaways = dogdrop_giveaways
     async def save_giveaways():
@@ -1425,7 +1425,7 @@ async def start_scanners(msg_queue, runtime=None):
                     event.chat_id, post_id, round(age, 3) if age is not None else 'unknown',
                     time.monotonic() - received_at)
             magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
-            dogdrop_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
+            dogdrop_giveaways.enqueue(text + ' ' + link_src + ' ' + telegram_buttons(event.message), 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
             raffles_upgrader_matches = RAFFLES_UPGRADER_PATTERN.findall(text)
             raffles_upgrader_username = RAFFLES_UPGRADER_USERNAME_PATTERN.findall(text)
             raffles_caser_matches = RAFFLES_CASER_PATTERN.findall(text)

@@ -12,11 +12,11 @@ from pathlib import Path
 import aiohttp
 
 CATEGORIES = {'betboom': 'BetBoom', 'upgrader': 'Upgrader', 'caser': 'Caser',
-              'magicdrop': 'Magic Drop', 'dogdrop': 'DogDrop', 'jabka': 'Жабка'}
+              'magicdrop': 'Magic Drop', 'dogdrop': 'DogDrop', '100skins': '100Skins', 'jabka': 'Жабка'}
 log = logging.getLogger('halyava')
 
 
-FEED_HEADER = re.compile(r'^(?:🪄 (MagicDrop) · Промокоды|🎡 (BetBoom) · Колесо фрибетов|🎁 (MagicDrop|DogDrop|Caser|Upgrader) · Розыгрыш)\n')
+FEED_HEADER = re.compile(r'^(?:🪄 (MagicDrop) · Промокоды|🎡 (BetBoom) · Колесо фрибетов|🎁 (MagicDrop|DogDrop|100Skins|Caser|Upgrader) · Розыгрыш)\n')
 
 
 PAIR = '🎁 Розыгрыши\n'
