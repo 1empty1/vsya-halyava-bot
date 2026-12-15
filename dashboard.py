@@ -23,6 +23,28 @@ def card(title, *lines):
     return '<b>' + title + '</b>\n<blockquote>' + '\n'.join(lines) + '</blockquote>'
 
 
+def youtube_card(status):
+    total = status.get('youtube_channels')
+    if total is None:
+        return card('▶️ YouTube', 'Нет данных сканера')
+    lines = ['Upgrader и Caser · обычные видео без Shorts']
+    if status.get('youtube_interval'):
+        lines.append(f"Интервал проверки · {status['youtube_interval'] // 60} мин")
+    last = status.get('youtube_last_scan')
+    current = status.get('youtube_scan')
+    if current is not None and current != last:
+        lines.append(f"Проверено сейчас · {current['ok'] + current['failed']} из {total}")
+    if last is not None:
+        lines.append('Последний цикл · ' + clock(status.get('youtube_checked_at')) + ' МСК')
+        lines.append(f"Успешно · {last['ok']} из {total}   ·   Ошибок · {last['failed']}")
+        skipped = total - last['ok'] - last['failed']
+        if skipped > 0:
+            lines.append(f'Не проверено · {skipped}')
+    else:
+        lines.append('Первая проверка ещё не завершена')
+    return card('▶️ YouTube', *lines)
+
+
 def partners(db, b, brand, page, live):
     if db is None:
         return '🔎 <b>Партнёры Twitch</b>\n\nБаза сканера пока недоступна.', []
@@ -88,6 +110,7 @@ def render(admin, owner, screen, brand=None, page=0):
         period += ' · нет данных'
     coverage = f"{value('twitch_live_joined')} / {value('twitch_live_total')}"
     channels = f"Telegram  <b>{number('TELEGRAM')}</b>   ·   Twitch  <b>{number('TWITCH')}</b>   ·   VK  <b>{number('VK')}</b>"
+    channels += f"\nYouTube  <b>{value('youtube_channels')}</b>"
     totals = f"Промокоды  <b>{amount('promo')}</b>   ·   Розыгрыши  <b>{amount('raffle')}</b>"
     if screen == 'home':
         if not db or any(s.get(k) in (None, 'starting', 'joining', 'connecting') for k in ('telegram','twitch','vk')):
@@ -111,7 +134,7 @@ def render(admin, owner, screen, brand=None, page=0):
                 [b('🔎 Партнёры','partners'), b('⚙️ Настройки','settings')]]
     elif screen == 'sources':
         vk = ', '.join(escape(r[0]) for r in db.execute("SELECT name FROM channels WHERE platform='VK' LIMIT 5")) if db else ''
-        text = card('📡 Источники', channels, 'VK · ' + (vk or '—')) + '\n\nОткрой список для управления каналами.'
+        text = card('📡 Источники', channels, 'VK · ' + (vk or '—')) + '\n\n' + youtube_card(s)
         rows = [[b('✈️ Telegram','list:tg:0'), b('🟣 Twitch','list:tw:0')],
                 [b('＋ Telegram','add:tg'), b('＋ Twitch','add:tw')], [b('🕘 Операции','jobs')]]
     elif screen in ('stats','yesterday'):
@@ -133,6 +156,7 @@ def render(admin, owner, screen, brand=None, page=0):
             'Webhook  ·  ' + ('повтор' if app.get('healthy') is False else 'в норме'),
             'Сохранение бота  ·  ' + ('повтор' if app.get('checkpoint_healthy') is False else 'в норме'),
             'Копия сканера  ' + clock(s.get('checkpoint_at')))
+        text += '\n\n' + youtube_card(s)
         rows = [[b('🕘 Операции','jobs'), b('📷 OCR','ocr')]]
     elif screen == 'ocr':
         text = card('📷 Распознавание · ' + state('ocr'), 'Обработка  ' + value('ocr_backend'),

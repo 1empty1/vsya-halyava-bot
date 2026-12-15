@@ -36,6 +36,25 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
             'message':{'message_id':4, 'chat':{'id':user,'type':'private'}}}})
         return self.bot.api.call_args.kwargs
 
+    async def test_youtube_status(self):
+        status = self.bot.admin.app['scanner_status']
+        self.assertIn('Нет данных сканера', (await self.click('sources'))['text'])
+        status.update(youtube_channels=157, youtube_interval=600, youtube_scan={'ok': 25, 'failed': 0})
+        text = (await self.click('sources'))['text']
+        self.assertIn('25 из 157', text)
+        self.assertIn('10 мин', text)
+        self.assertIn('YouTube  <b>157</b>', (await self.click('home'))['text'])
+        status.update(youtube_last_scan={'ok': 150, 'failed': 1}, youtube_checked_at=1797296467)
+        for screen in ('sources', 'diag'):
+            text = (await self.click(screen))['text']
+            self.assertIn('150 из 157', text)
+            self.assertIn('Ошибок · 1', text)
+            self.assertIn('Не проверено · 6', text)
+        status['youtube_scan'] = status['youtube_last_scan'] = {'ok': 157, 'failed': 0}
+        text = (await self.click('sources'))['text']
+        self.assertIn('157 из 157', text)
+        self.assertNotIn('Проверено сейчас', text)
+
     async def test_screens(self):
         for screen in dashboard.SCREENS:
             result = await self.click(screen)
