@@ -230,6 +230,7 @@ def init_db():
     c.execute('CREATE TABLE IF NOT EXISTS channels\n                 (id INTEGER PRIMARY KEY, name TEXT, platform TEXT)')
     c.execute("CREATE TABLE IF NOT EXISTS raffles\n                 (id INTEGER PRIMARY KEY,\n                  channel TEXT,\n                  site TEXT,\n                  raffle_url TEXT,\n                  raffle_id TEXT,\n                  first_seen TEXT,\n                  last_seen TEXT,\n                  message_count INTEGER DEFAULT 1,\n                  status TEXT DEFAULT 'active')")
     c.execute('CREATE TABLE IF NOT EXISTS telegram_channels\n                 (id INTEGER PRIMARY KEY,\n                  channel_username TEXT UNIQUE,\n                  streamer_name TEXT,\n                  site TEXT)')
+    c.execute("CREATE INDEX IF NOT EXISTS betboom_wheel_history ON raffles(raffle_id COLLATE NOCASE, id DESC) WHERE site='betboom'")
     scanner_stats.start(conn)
     c.execute('SELECT COUNT(*) FROM channels')
     if c.fetchone()[0] == 0:
@@ -317,7 +318,7 @@ def extract_betboom_raffles(text):
     return list(found.items())
 
 def save_betboom_raffle(channel, raffle_url, raffle_id):
-    """КД 30 минут от первого уведомления, отдельно для канала и колеса.
+    """Общий для Twitch и Telegram КД 30 минут от первого уведомления по колесу.
 
     Повторы обновляют last_seen, но не first_seen, поэтому не продлевают КД.
     BEGIN IMMEDIATE защищает от одновременных повторов из разных обработчиков.
@@ -326,7 +327,11 @@ def save_betboom_raffle(channel, raffle_url, raffle_id):
     try:
         conn.execute('BEGIN IMMEDIATE')
         timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
-        row = conn.execute("SELECT id, first_seen, message_count FROM raffles WHERE channel=? AND site='betboom' AND raffle_id=? ORDER BY id DESC LIMIT 1", (channel, raffle_id)).fetchone()
+        row = conn.execute(
+            "SELECT id, first_seen, message_count FROM raffles "
+            "WHERE site='betboom' AND raffle_id=? COLLATE NOCASE ORDER BY id DESC LIMIT 1",
+            (raffle_id,),
+        ).fetchone()
         notify = row is None
         if row:
             try:

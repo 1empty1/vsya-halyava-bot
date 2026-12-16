@@ -31,6 +31,29 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_betboom_cooldown_shared_by_all_sources(self):
+        def seen(source, code, stamp):
+            url = 'https://betboom.ru/freestream/' + code
+            key, link = self.module.extract_betboom_raffles(url)[0]
+            with patch.object(self.module.time, 'strftime', return_value='2026-12-16 ' + stamp):
+                return self.module.save_raffle(source, 'betboom', link, key)
+
+        self.assertTrue(seen('lamm1k', 'lama4143', '11:20:00'))
+        self.assertFalse(seen('mariomax11', 'lama4143', '11:20:00'))
+        self.assertFalse(seen('tg_sdlexcast', 'LAMA4143/?utm=abc', '11:23:00'))
+        self.assertTrue(seen('tg_sdlexcast', 'lama4144', '11:23:00'))
+        self.module.init_db()
+        self.assertFalse(seen('tg_boltcast', 'lama4143#promo', '11:49:59'))
+        self.assertTrue(seen('betbist', 'lama4143', '11:50:00'))
+
+    def test_simultaneous_betboom_reposts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        url = 'https://betboom.ru/freestream/lama4143'
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            sent = list(pool.map(lambda i: self.module.save_raffle(
+                str(i), 'betboom', url, 'betboom_lama4143'), range(13)))
+        self.assertEqual(sum(sent), 1)
+
     def event(self, code='MD-T9TE-WZD4-AH5V', channel='xal9va_ot_pozitiva', author='streamer'):
         return SimpleNamespace(echo=False, content=code,
                                channel=SimpleNamespace(name=channel),
