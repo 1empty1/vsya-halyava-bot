@@ -88,14 +88,17 @@ def other_source(db, url):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='yt_raffles'").fetchone():
             break
         row = db.execute('SELECT state FROM yt_raffles WHERE site=? AND code=?', (site, code)).fetchone()
-        if row and row[0] in ('pending', 'sent'):
+        if row and row[0] in ('pending', 'sent', 'external', 'queued', 'old'):
             return True
         db.execute("INSERT OR IGNORE INTO yt_raffles(site,code,state) VALUES(?,?,'external')", (site, code))
     return False
 
 
 class Monitor:
-    def __init__(self, db, session, send, persist, status):
+    def __init__(self, db, session, send, persist, status, outbox=None):
+        self.outbox = outbox
+        self.retry = {}
+        self.pause_until = 0
         self.db, self.session, self.send = db, session, send
         self.persist, self.status = persist, status
         self.start = init(db)
@@ -140,51 +143,94 @@ class Monitor:
 
     async def deliver(self):
         rows = self.db.execute("SELECT site,code,video,url,author FROM yt_raffles WHERE state='pending'").fetchall()
-        if rows:
+        if rows and self.outbox is None:
             await self.persist()
         for site, code, video, url, author in rows:
             text = feed.raffle(site.capitalize(), url, 'YOUTUBE', author,
                                'https://www.youtube.com/watch?v='+video)
-            await self.send(text)
+            if self.outbox is None:
+                await self.send(text)
             with self.db:
-                self.db.execute("UPDATE yt_raffles SET state='sent' WHERE site=? AND code=?", (site, code))
+                if self.outbox is not None:
+                    from raffle_delivery import put
+                    put(self.db, text, site, code)
+                    self.outbox.wake.set()
+                self.db.execute('UPDATE yt_raffles SET state=? WHERE site=? AND code=?',
+                                ('queued' if self.outbox is not None else 'sent', site, code))
                 scanner_stats.record(self.db, 'raffle', site)
             await self.persist()
-            log.info('YouTube delivered %s %s video=%s', site, code, video)
+            log.info('YouTube %s %s %s video=%s', 'queued' if self.outbox else 'delivered', site, code, video)
+
+    async def check(self, uid, author):
+        try:
+            await self.scan(uid, author)
+        except Exception as exc:
+            status = getattr(exc, 'status', None)
+            if status in (404, 410):
+                self.retry.pop(uid, None)
+            else:
+                attempt = self.retry.get(uid, (0, 0))[0] + 1
+                delay = min(600, 30 * 2 ** min(attempt - 1, 5))
+                if status == 429:
+                    header = (getattr(exc, 'headers', None) or {}).get('Retry-After', '')
+                    delay = max(120, delay, int(header) if header.isdigit() else 0)
+                    self.pause_until = time.monotonic() + delay
+                self.retry[uid] = (attempt, time.monotonic() + delay)
+            if len(self.retry) <= 3:
+                log.warning('YouTube check %s failed: %s %s', uid, type(exc).__name__, status)
+            return False
+        self.retry.pop(uid, None)
+        return True
+
+    async def pending(self):
+        if self.status.get('telegram') == 'online' and self.db.execute(
+                "SELECT 1 FROM yt_raffles WHERE state='pending'").fetchone():
+            await self.deliver()
 
     async def cycle(self):
-        retry_after = 0
         counts = {'ok': 0, 'failed': 0}
         self.status['youtube_scan'] = counts
         for uid, author in CHANNELS.items():
-            try:
-                await self.scan(uid, author)
+            if time.monotonic() < self.pause_until:
+                break
+            if await self.check(uid, author):
                 counts['ok'] += 1
-            except Exception as exc:
+            else:
                 counts['failed'] += 1
-                if counts['failed'] <= 3:
-                    log.warning('YouTube check %s failed: %s %s', uid, type(exc).__name__, getattr(exc, 'status', ''))
-                if getattr(exc, 'status', None) == 429:
-                    break
-            if time.monotonic() >= retry_after and self.status.get('telegram') == 'online' and self.db.execute(
-                    "SELECT 1 FROM yt_raffles WHERE state='pending'").fetchone():
-                try:
-                    await self.deliver()
-                except Exception as exc:
-                    log.warning('YouTube delivery deferred: %s', type(exc).__name__)
-                    retry_after = time.monotonic() + max(30, getattr(exc, 'seconds', 0))
+            await self.pending()
             await asyncio.sleep(.3)
+        await self.pending()
         await self.persist()
         totals = dict(self.db.execute('SELECT state, count(*) FROM yt_raffles GROUP BY state'))
         self.status.update(youtube_checked_at=int(time.time()), youtube_last_scan=counts,
-                           youtube_raffles=totals)
+                           youtube_retries=len(self.retry), youtube_raffles=totals)
         log.info('YouTube scan %s', counts)
+
+    async def retry_failed(self, deadline):
+        # Limit retries to one extra full sweep during a service-wide outage.
+        budget = len(CHANNELS)
+        while budget and self.retry and time.monotonic() < deadline:
+            now = time.monotonic()
+            due = max(self.pause_until, min(t for _, t in self.retry.values()))
+            if due > now:
+                await asyncio.sleep(min(deadline, due) - now)
+                continue
+            for uid, (_, when) in list(self.retry.items()):
+                if not budget or time.monotonic() >= deadline or time.monotonic() < self.pause_until:
+                    break
+                if when <= now:
+                    budget -= 1
+                    await self.check(uid, CHANNELS[uid])
+                    self.status['youtube_retries'] = len(self.retry)
+                    await self.pending()
+                    await asyncio.sleep(.3)
 
     async def run(self):
         while True:
-            started = time.monotonic()
+            deadline = time.monotonic() + INTERVAL
             try:
                 await self.cycle()
+                await self.retry_failed(deadline)
             except Exception as exc:
                 log.warning('YouTube retry: %s', type(exc).__name__)
-            await asyncio.sleep(max(30, INTERVAL - (time.monotonic()-started)))
+            await asyncio.sleep(max(1, max(self.pause_until, deadline) - time.monotonic()))

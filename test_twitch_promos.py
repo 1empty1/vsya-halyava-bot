@@ -217,6 +217,22 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(url, links)
         self.assertIn('https://lurkology.com/logs?c=vsevkusno&u=vsevkusno&d=2026-12', links)
 
+    async def test_cloud_group_queue_deduplicates_while_offline(self):
+        q = self.scanner.outbox
+        q.persist = AsyncMock()
+        q.send = AsyncMock()
+        link = 'https://raffles.caser.gg/wise/r/ABCD1234'
+        wheel = 'https://betboom.ru/freestream/lama4143'
+        for source in ('foo', 'bar'):
+            await self.scanner.event_message(self.event(link + ' ' + wheel, source))
+            await self.scanner.event_message(self.event(channel=source))
+        await q.flush()
+        self.assertEqual(q.send.await_count, 3)
+        self.assertEqual(q.status['group_pending'], 0)
+        self.assertTrue(any(link in call.args[0] for call in q.send.await_args_list))
+        self.assertTrue(any(wheel in call.args[0] for call in q.send.await_args_list))
+        self.assertTrue(any('MD-T9TE-WZD4-AH5V' in call.args[0] for call in q.send.await_args_list))
+
     async def test_two_raffles_one_message(self):
         from telethon.extensions.html import parse
         from bot import classify

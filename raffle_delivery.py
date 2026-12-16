@@ -1,0 +1,179 @@
+"""Atomic raffle reservations and a restart-safe Telegram outbox."""
+import asyncio
+from contextlib import closing
+import logging
+import re
+import secrets
+import sqlite3
+import time
+
+import feed
+import scanner_stats
+import youtube_monitor
+
+log = logging.getLogger('group_delivery')
+LINK = re.compile(
+    r'(?<![\w./@=-])(?:https?://)?(?P<host>(?:[a-z0-9-]+\.)*(?P<site>upgrader|caser)\.[a-z]{2,63})/'
+    r'(?:(?:[\w-]+/)?r/(?P<code>[\w-]{1,64})|(?P<partner>(?!r\b)[\w-]{1,64}))'
+    r'(?=/?(?:$|[\s?#,;:!.)\]>"\x27*<|]))', re.I | re.ASCII)
+
+
+def links(text):
+    for match in LINK.finditer(text):
+        site = match['site'].lower()
+        host = match['host'].lower()
+        if not host.startswith('raffles.') and not (site == 'upgrader' and match['code']):
+            continue
+        if match['partner'] and host.count('.') != 2:
+            continue
+        url = 'https://' + match[0].split('://')[-1]
+        if match['code']:
+            yield site, 'id:' + match['code'].upper(), url
+        else:
+            yield site, 'page:' + match['partner'].lower(), url
+
+
+def init(db):
+    youtube_monitor.init(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS group_outbox(
+        token INTEGER PRIMARY KEY, body TEXT NOT NULL, attempts INTEGER DEFAULT 0,
+        due REAL DEFAULT 0, yt_site TEXT, yt_code TEXT)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS raffle_history
+                  ON raffles(site,raffle_id COLLATE NOCASE,id DESC)""")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='raffle_history_migrated'").fetchone():
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE raffle_history_migrated(version INTEGER)")
+        for row_id, url in db.execute(
+                "SELECT id,raffle_url FROM raffles WHERE site IN ('caser','upgrader')"):
+            for site, key, _ in links(url or ''):
+                if key.startswith('id:'):
+                    db.execute("INSERT OR IGNORE INTO yt_raffles(site,code,state) VALUES(?,?,'external')",
+                               (site, key[3:]))
+                else:
+                    db.execute('UPDATE raffles SET raffle_id=? WHERE id=?', (key, row_id))
+
+
+def reserve(db, channel, site, key, url):
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    if key.startswith('id:'):
+        accepted = db.execute(
+            "INSERT OR IGNORE INTO yt_raffles(site,code,state) VALUES(?,?,'external')",
+            (site, key[3:])).rowcount
+        if not accepted:
+            scanner_stats.record(db, 'repeat', site)
+            return False
+    else:
+        row = db.execute("""SELECT id,first_seen FROM raffles
+            WHERE site=? AND raffle_id=? COLLATE NOCASE ORDER BY id DESC LIMIT 1""",
+            (site, key)).fetchone()
+        if row:
+            cooldown = 1800 if site == 'betboom' else 14400
+            elapsed = db.execute("SELECT strftime('%s',?)-strftime('%s',?)", (stamp, row[1])).fetchone()[0]
+            if elapsed is not None and 0 <= elapsed < cooldown:
+                db.execute("UPDATE raffles SET last_seen=?,message_count=coalesce(message_count,0)+1 WHERE id=?",
+                           (stamp, row[0]))
+                scanner_stats.record(db, 'repeat', site)
+                return False
+    db.execute("""INSERT INTO raffles(channel,site,raffle_url,raffle_id,first_seen,last_seen)
+                  VALUES(?,?,?,?,?,?)""", (channel, site, url, key, stamp, stamp))
+    scanner_stats.record(db, 'raffle', site)
+    return True
+
+
+def put(db, body, site=None, code=None):
+    db.execute('INSERT INTO group_outbox(token,body,yt_site,yt_code) VALUES(?,?,?,?)',
+               (secrets.randbits(63) or 1, body, site, code))
+
+
+async def telegram_send(client, destination, body, token):
+    from telethon.extensions.html import parse
+    from telethon.errors import RandomIdDuplicateError
+    from telethon.tl.functions.messages import SendMessageRequest
+    text, entities = parse(body)
+    peer = await client.get_input_entity(destination)
+    try:
+        await client(SendMessageRequest(peer=peer, message=text, entities=entities,
+                                        random_id=token, no_webpage=True))
+    except RandomIdDuplicateError:
+        log.info('Telegram already accepted queued message')
+
+
+class Outbox:
+    def __init__(self, path, send, persist=None, status=None):
+        self.path, self.send, self.persist = path, send, persist
+        self.status = status if status is not None else {}
+        self.lock = asyncio.Lock()
+        self.wake = asyncio.Event()
+        self.blocked = 0
+
+    def enqueue(self, bodies):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for body in bodies:
+                put(db, body)
+        self.wake.set()
+
+    def raffles(self, text, platform, name, wheels, origin=None):
+        items = list(links(text)) + [('betboom', key, url) for key, url in wheels]
+        if not items:
+            return 0
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            accepted = []
+            for site, key, url in items:
+                if reserve(db, name, site, key, url):
+                    accepted.append({'site': 'BetBoom' if site == 'betboom' else site.capitalize(), 'url': url})
+            for body in feed.raffle_posts(accepted, platform, name, origin):
+                put(db, body)
+        if accepted:
+            self.wake.set()
+            log.info('Queued raffles source=%s count=%d', platform, len(accepted))
+        return len(accepted)
+
+    async def flush(self):
+        async with self.lock:
+            if time.time() < self.blocked:
+                return
+            with closing(sqlite3.connect(self.path)) as db:
+                rows = db.execute('SELECT token,body,attempts,yt_site,yt_code FROM group_outbox WHERE due<=? ORDER BY due,rowid LIMIT 20',
+                                  (time.time(),)).fetchall()
+                if rows:
+                    self.status['group_pending'] = db.execute('SELECT count(*) FROM group_outbox').fetchone()[0]
+                    if self.persist:
+                        await self.persist()
+                for token, body, attempts, site, code in rows:
+                    if time.time() < self.blocked:
+                        break
+                    try:
+                        await asyncio.wait_for(self.send(body, token), timeout=45)
+                    except Exception as exc:
+                        wait = getattr(exc, 'seconds', 0) or 0
+                        delay = max(wait, min(300, 2 ** min(attempts, 9)))
+                        if wait:
+                            self.blocked = time.time() + wait
+                        with db:
+                            db.execute('UPDATE group_outbox SET attempts=attempts+1,due=? WHERE token=?',
+                                       (time.time()+delay, token))
+                        log.warning('Group delivery retry in %ds: %s', delay, type(exc).__name__)
+                    else:
+                        with db:
+                            if site:
+                                db.execute("UPDATE yt_raffles SET state='sent' WHERE site=? AND code=?", (site, code))
+                            db.execute('DELETE FROM group_outbox WHERE token=?', (token,))
+                        log.info('Group delivery confirmed after %d retries', attempts)
+                self.status['group_pending'] = db.execute('SELECT count(*) FROM group_outbox').fetchone()[0]
+                if rows and self.persist:
+                    await self.persist()
+
+    async def run(self):
+        while True:
+            self.wake.clear()
+            try:
+                await self.flush()
+            except Exception as exc:
+                log.warning('Group queue retry: %s', type(exc).__name__)
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=1 if self.status.get('group_pending') else 10)
+            except asyncio.TimeoutError:
+                pass

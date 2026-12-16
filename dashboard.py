@@ -42,6 +42,8 @@ def youtube_card(status):
             lines.append(f'Не проверено · {skipped}')
     else:
         lines.append('Первая проверка ещё не завершена')
+    if status.get('youtube_retries'):
+        lines.append(f"Ожидают повторной проверки · {status['youtube_retries']}")
     return card('▶️ YouTube', *lines)
 
 
@@ -153,6 +155,7 @@ def render(admin, owner, screen, brand=None, page=0):
             'Вне охвата  ' + (escape(missing) or value('twitch_live_unmonitored')),
             'Последнее сообщение  ' + clock(s.get('twitch_last_message_at')))
         text += '\n\n' + card('📬 Доставка', f'В очереди личных сообщений  {pending}',
+            "В очереди группы  " + value('group_pending'),
             'Webhook  ·  ' + ('повтор' if app.get('healthy') is False else 'в норме'),
             'Сохранение бота  ·  ' + ('повтор' if app.get('checkpoint_healthy') is False else 'в норме'),
             'Копия сканера  ' + clock(s.get('checkpoint_at')))
