@@ -223,3 +223,20 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.update({'message':{'message_id':60,'from':{'id':2},'chat':{'id':2,'type':'private'},'text':'/start'}})
         self.assertIn('Выбери категории',self.bot.api.call_args.kwargs['text'])
         self.assertNotIn('adm:home',str(self.bot.api.call_args.kwargs['reply_markup']))
+
+    async def test_numeric_telegram_group_id_is_accepted(self):
+        self.assertEqual(normalize_channel('-1002434679886','TELEGRAM'), '-1002434679886')
+        from types import SimpleNamespace
+        scanner = Store(Path(self.tmp.name)/'group.db')
+        scanner.db.execute('CREATE TABLE channels(id INTEGER PRIMARY KEY,name TEXT,platform TEXT)')
+        scanner.db.commit()
+        client = AsyncMock()
+        client.is_connected = lambda: True
+        client.get_entity.return_value = SimpleNamespace(id=2434679886, broadcast=False, username=None, left=False)
+        checkpoint = SimpleNamespace(save=AsyncMock())
+        self.admin.app.update(scanner_store=scanner, scanner_telegram_client=client, scanner_checkpoint=checkpoint)
+        await self.admin.apply({'name':'-1002434679886','platform':'TELEGRAM','action':'add'})
+        self.assertEqual(scanner.db.execute("SELECT name FROM channels WHERE platform='TELEGRAM'").fetchone()[0], '-1002434679886')
+        client.get_entity.assert_awaited_once_with(-1002434679886)
+
+

@@ -30,6 +30,8 @@ COMMANDS = {'/admin', '/status', '/channels', '/jobs', '/addtg', '/addtwitch', '
 
 def normalize_channel(value, platform):
     value = value.strip()
+    if platform == 'TELEGRAM' and re.fullmatch(r'-100\d{5,}', value):
+        return value
     if '/' in value or '://' in value:
         parsed = urlparse(value if '://' in value else 'https://' + value)
         hosts = {'t.me', 'telegram.me'} if platform == 'TELEGRAM' else {'twitch.tv', 'www.twitch.tv'}
@@ -39,7 +41,7 @@ def normalize_channel(value, platform):
     else:
         value = value.lstrip('@' if platform == 'TELEGRAM' else '#@')
     if not re.fullmatch(r'[A-Za-z0-9_]{1,32}' if platform == 'TELEGRAM' else r'[A-Za-z0-9_]{1,25}', value):
-        raise ValueError('Укажи публичный username канала. Ссылки на посты и приглашения пока не поддерживаются.')
+        raise ValueError('Укажи публичный username канала или ID чата в формате -1001234567890.')
     return value.lower()
 
 def migrate_channel_duplicates(db):
@@ -443,10 +445,13 @@ class Admin:
             client = self.app.get('scanner_telegram_client')
             if client is None or not client.is_connected():
                 raise RuntimeError('Telegram reconnecting')
-            entity = await client.get_entity(name)
-            if not getattr(entity, 'broadcast', False):
-                raise ValueError('Это не публичный Telegram-канал.')
-            if not verify or getattr(entity, 'left', True):
+            entity = await client.get_entity(int(name) if re.fullmatch(r'-100\d+', name) else name)
+            is_group = not getattr(entity, 'broadcast', False)
+            if is_group and not re.fullmatch(r'-100\d+', name):
+                raise ValueError('Для группы укажи её ID в формате -1001234567890.')
+            if not verify and is_group and getattr(entity, 'left', False):
+                raise ValueError('Аккаунт сканера не состоит в этом чате.')
+            if not verify and not is_group and getattr(entity, 'left', True):
                 await client(JoinChannelRequest(entity))
             if verify:
                 from telethon.tl.functions.channels import GetParticipantRequest
