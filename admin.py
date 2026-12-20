@@ -224,7 +224,7 @@ class Admin:
             await self.listing(owner,parts[2],int(parts[3]),mid)
         elif action=='add' and len(parts)==3 and parts[2] in ('tg','tw'):
             kind=parts[2];self.set_ui(owner,{'mode':'add','kind':kind,'expires':time.time()+900})
-            await self.show(owner,('✈️ Новый Telegram-канал' if kind=='tg' else '🟣 Новый Twitch-канал')+'\n\nПришли следующим сообщением ссылку или @username.\n'+('Публичный канал; сканер подпишется своим аккаунтом.' if kind=='tg' else 'Канал включится при следующем выборе чатов, обычно до 7 минут.'),[[b('Отмена','home')]],mid)
+            await self.show(owner,('✈️ Новый Telegram-источник' if kind=='tg' else '🟣 Новый Twitch-канал')+'\n\nПришли следующим сообщением ссылку, @username или ID чата.\n'+('Для публичного канала укажи @username или t.me/username. Для группы укажи ID в формате -1001234567890. Аккаунт сканера уже должен состоять в группе.' if kind=='tg' else 'Канал включится при следующем выборе чатов, обычно до 7 минут.'),[[b('Отмена','home')]],mid)
         elif action=='pick' and len(parts)==5 and parts[2] in ('tg','tw') and parts[3].isdigit() and parts[4].isdigit():
             kind=parts[2];platform={'tg':'TELEGRAM','tw':'TWITCH'}[kind];scanner=self.app.get('scanner_store')
             row=scanner.db.execute('SELECT name FROM channels WHERE id=? AND platform=?',(int(parts[3]),platform)).fetchone() if scanner else None
