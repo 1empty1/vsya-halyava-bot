@@ -1444,6 +1444,80 @@ async def start_scanners(msg_queue, runtime=None):
                         msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ]: {e}\n')
     tg_client.add_event_handler(tg_handler, events.MessageEdited())
 
+    async def backfill_telegram(start_ts, end_ts):
+        """Replay matching promo and giveaway posts from a bounded outage window."""
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        sources = get_channels('TELEGRAM')
+        entities = {}
+        cached = list(chat_resolver.cache.values())
+        for source in sources:
+            matches = [chat for chat in cached if set(telegram_channel_keys(source)).intersection(
+                telegram_channel_keys(getattr(chat, 'username', ''))) or
+                set(telegram_channel_keys(source)).intersection(
+                    telegram_channel_keys('-100' + str(getattr(chat, 'id', ''))))]
+            entity = matches[0] if matches else None
+            try:
+                if entity is None:
+                    lookup = int(source) if re.fullmatch(r'-100\d+', str(source)) else source
+                    entity = await tg_client.get_entity(lookup)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logging.getLogger('telegram.backfill').warning(
+                    'Source lookup failed source=%s reason=%s', source, type(exc).__name__)
+                continue
+            entities[getattr(entity, 'id', source)] = entity
+
+        total = len(entities)
+        scanned = candidates = queued = 0
+        log = logging.getLogger('telegram.backfill')
+        end_dt = datetime.fromtimestamp(end_ts, timezone.utc)
+        for entity in entities.values():
+            scanned += 1
+            try:
+                page = []
+                async for message in tg_client.iter_messages(entity, offset_date=end_dt):
+                    stamp = getattr(message, 'date', None)
+                    if stamp is None or stamp.timestamp() < start_ts:
+                        break
+                    if stamp.timestamp() <= end_ts:
+                        page.append(message)
+                for message in reversed(page):
+                    text = telegram_message_text(message) + ' ' + telegram_buttons(message)
+                    relevant = bool(PROMO_PATTERN.search(text) or
+                        magic_giveaways.extract(text) or dogdrop_giveaways.extract(text) or
+                        dogdrop_giveaways.extract_skins(text) or
+                        raffle_delivery.links(text) or extract_betboom_raffles(text))
+                    username = getattr(entity, 'username', None)
+                    ocr_photo = bool(username and username.lower() in {
+                        'bandurka34', 'magicproverka', 'team1uke', 'plusvibeee'
+                    } and photo_promos.enqueue(message, message.chat_id, username,
+                                                getattr(entity, 'title', username), recovery=True))
+                    if not relevant and not ocr_photo:
+                        continue
+                    candidates += 1
+                    before = len(SEEN_PROMOS)
+                    await tg_handler(SimpleNamespace(chat=entity, chat_id=message.chat_id,
+                                                     message=message, from_history=True))
+                    queued += max(0, len(SEEN_PROMOS) - before)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning('Source replay failed source=%s reason=%s',
+                            getattr(entity, 'username', getattr(entity, 'id', 'unknown')),
+                            type(exc).__name__)
+            if scanned % 50 == 0:
+                log.info('Replay progress sources=%s/%s candidates=%s codes=%s',
+                         scanned, total, candidates, queued)
+        result = {'sources': total, 'scanned': scanned, 'candidates': candidates,
+                  'codes': queued, 'start': start_ts, 'end': end_ts}
+        log.info('Replay complete sources=%s candidates=%s codes=%s', total, candidates, queued)
+        return result
+
+    if runtime is not None:
+        runtime['telegram_backfill'] = backfill_telegram
+
     def ocr_source_enabled(entity):
         keys = source_keys()
         return bool(keys.intersection(telegram_channel_keys(getattr(entity, 'username', ''))) or

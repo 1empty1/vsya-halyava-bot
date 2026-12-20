@@ -274,6 +274,46 @@ def make_app():
             ).fetchone()[0]
         return web.json_response(payload, headers={'Cache-Control':'no-store'})
     app.router.add_get('/admin/channels-audit', channels_audit)
+    async def telegram_backfill(request):
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', ''),
+                                   os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        scanner = request.app.get('telegram_backfill')
+        if scanner is None:
+            raise web.HTTPServiceUnavailable(text='Telegram scanner is not ready')
+        try:
+            body = await request.json()
+            start = int(body['start'])
+            end = int(body['end'])
+        except (ValueError, KeyError, TypeError):
+            raise web.HTTPBadRequest(text='Expected integer start and end timestamps')
+        now = int(time.time())
+        if not now-86400 <= start < end <= now or end-start > 6*3600:
+            raise web.HTTPBadRequest(text='Backfill range must be at most six hours in the last day')
+        task = request.app.get('telegram_backfill_task')
+        if task and not task.done():
+            raise web.HTTPConflict(text='Telegram backfill is already running')
+        request.app['telegram_backfill_status'] = {'state':'running','start':start,'end':end}
+        async def run():
+            try:
+                result = await scanner(start, end)
+                request.app['telegram_backfill_status'] = {'state':'done', **result}
+            except asyncio.CancelledError:
+                request.app['telegram_backfill_status'] = {'state':'cancelled'}
+                raise
+            except Exception as exc:
+                request.app['telegram_backfill_status'] = {'state':'failed','error':type(exc).__name__}
+                log.warning('Telegram backfill failed: %s', type(exc).__name__)
+        request.app['telegram_backfill_task'] = asyncio.create_task(run(), name='telegram-backfill')
+        return web.json_response({'state':'running','start':start,'end':end},status=202)
+    async def telegram_backfill_status(request):
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', ''),
+                                   os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        return web.json_response(request.app.get('telegram_backfill_status', {'state':'idle'}),
+                                 headers={'Cache-Control':'no-store'})
+    app.router.add_post('/admin/telegram-backfill', telegram_backfill)
+    app.router.add_get('/admin/telegram-backfill', telegram_backfill_status)
     async def channel_add(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
             raise web.HTTPUnauthorized()
