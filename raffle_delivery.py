@@ -140,12 +140,15 @@ class Outbox:
                                   (time.time(),)).fetchall()
                 if rows:
                     self.status['group_pending'] = db.execute('SELECT count(*) FROM group_outbox').fetchone()[0]
+                    staged = time.monotonic()
                     if self.persist:
                         await self.persist()
+                    saved = time.monotonic()
                 for token, body, attempts, site, code in rows:
                     if time.time() < self.blocked:
                         break
                     try:
+                        sending = time.monotonic()
                         await asyncio.wait_for(self.send(body, token), timeout=45)
                     except Exception as exc:
                         wait = getattr(exc, 'seconds', 0) or 0
@@ -161,7 +164,8 @@ class Outbox:
                             if site:
                                 db.execute("UPDATE yt_raffles SET state='sent' WHERE site=? AND code=?", (site, code))
                             db.execute('DELETE FROM group_outbox WHERE token=?', (token,))
-                        log.info('Group delivery confirmed after %d retries', attempts)
+                        log.info('Group delivery confirmed after %d retries save=%.3fs wait=%.3fs send=%.3fs',
+                                 attempts, saved-staged, sending-saved, time.monotonic()-sending)
                 self.status['group_pending'] = db.execute('SELECT count(*) FROM group_outbox').fetchone()[0]
                 if rows and self.persist:
                     await self.persist()

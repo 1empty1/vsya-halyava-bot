@@ -15,7 +15,7 @@ from bandwidth import trace, traffic
 from queue import Queue
 from twitchio.ext import commands
 from telethon import TelegramClient, events
-from telegram_runtime import MeteredConnection
+from telegram_runtime import MeteredConnection, SourceIndex, priority_history, monitor_loop
 import os
 from telegram_runtime import ChatResolver, TimedTelegramClient, supervise_telegram, setup_timing_log, event_age, telegram_status
 from promo_hints import resolve_masked_promo
@@ -1231,11 +1231,20 @@ async def start_scanners(msg_queue, runtime=None):
     outbox = raffle_delivery.Outbox(DB_PATH, send_queued, save_giveaways, msg_queue.status)
     twitch_bot.outbox = outbox
 
+    index = SourceIndex(runtime['scanner_store'].db, lambda: get_channels('TELEGRAM'),
+                        telegram_channel_keys) if runtime is not None else None
+
+    def source_keys():
+        if index:
+            return index.current()
+        return {key for name in get_channels('TELEGRAM') for key in telegram_channel_keys(name)}
+
     @tg_client.on(events.NewMessage(incoming=True, outgoing=True))
     async def tg_handler(event):
         received_at = time.monotonic()
         age = event_age(event.message)
         chat = await chat_resolver.resolve(event)
+        resolved_at = time.monotonic()
         if not chat:
             return
         chat_id = str(event.chat_id)
@@ -1243,9 +1252,7 @@ async def start_scanners(msg_queue, runtime=None):
             msg_queue.put('[TELEGRAM] Новый комментарий - проверяю подсказку\n')
         chat_username = getattr(chat, 'username', None)
         chat_title = getattr(chat, 'title', None)
-        configured_keys = set()
-        for configured in get_channels('TELEGRAM'):
-            configured_keys.update(telegram_channel_keys(configured))
+        configured_keys = source_keys()
         event_keys = set(telegram_channel_keys(chat_id))
         event_keys.update(telegram_channel_keys(chat_username))
         event_keys.update(telegram_channel_keys(chat_title))
@@ -1318,6 +1325,12 @@ async def start_scanners(msg_queue, runtime=None):
                     ordered_matches.append(code)
             matches = ordered_matches
             if matches:
+                logging.getLogger('promo.timing').info(
+                    'TG promo source=%s post=%s via=%s age=%s lookup=%.3fs parse=%.3fs edited=%s',
+                    chat_username or chat_id, post_id,
+                    'backup' if getattr(event,'from_history',False) else 'push',
+                    round(age,3) if age is not None else None, resolved_at-received_at,
+                    time.monotonic()-resolved_at, bool(getattr(event.message,'edit_date',None)))
                 decrypted_codes = {}
                 for code in matches:
                     if '*' in code or '?' in code:
@@ -1407,6 +1420,8 @@ async def start_scanners(msg_queue, runtime=None):
                                     note = (note + '\n🔓 Код расшифрован автоматически').strip()
                                 tg_msg = feed.magic_post('TELEGRAM', display_name, origin, blocks, note, site=site)
                                 outbox.enqueue([tg_msg])
+                                logging.getLogger('promo.timing').info(
+                                    'TG promo queued post=%s elapsed=%.3fs', post_id, time.monotonic()-received_at)
                             if unresolved and comments_client is not None:
 
                                 async def _send_resolved(resolved, votes_count):
@@ -1430,9 +1445,7 @@ async def start_scanners(msg_queue, runtime=None):
     tg_client.add_event_handler(tg_handler, events.MessageEdited())
 
     def ocr_source_enabled(entity):
-        keys = set()
-        for source in get_channels('TELEGRAM'):
-            keys.update(telegram_channel_keys(source))
+        keys = source_keys()
         return bool(keys.intersection(telegram_channel_keys(getattr(entity, 'username', ''))) or
                     keys.intersection(telegram_channel_keys('-100' + str(entity.id))))
 
@@ -1442,6 +1455,11 @@ async def start_scanners(msg_queue, runtime=None):
         await photo_promos.recover(ocr_source_enabled)
 
     tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(supervise_platform('TWITCH', lambda: run_twitch_reader(twitch_bot), msg_queue)), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(supervise_platform('VK', lambda: vk_scanner(msg_queue, tg_client, outbox), msg_queue))]
+    tasks.append(asyncio.create_task(monitor_loop(), name='scanner-loop-monitor'))
+    tasks.append(asyncio.create_task(priority_history(
+        tg_client, chat_resolver, ocr_source_enabled, tg_handler,
+        lambda m: PROMO_PATTERN.search(telegram_message_text(m)), msg_queue.status),
+        name='priority-telegram-history'))
     tasks.append(asyncio.create_task(outbox.run(), name='group-outbox'))
     if runtime is not None and runtime.get('session') is not None:
         async def send_group_notification(message):

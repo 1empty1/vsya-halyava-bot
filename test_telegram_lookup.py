@@ -40,3 +40,65 @@ class LookupTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.01)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError): await task
+
+
+class PriorityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delayed_push_history_and_edit(self):
+        from datetime import datetime, timezone, timedelta
+        from unittest.mock import patch
+        from telegram_runtime import priority_history
+        now = datetime.now(timezone.utc)
+        channel = SimpleNamespace(broadcast=True, username='deldaet')
+        resolver = SimpleNamespace(cache={5:channel})
+        def post(n, age, edit=None):
+            return SimpleNamespace(id=n, chat_id=5, date=now-timedelta(seconds=age), edit_date=edit)
+        page = [post(1999,1),post(1998,3),post(1997,90)]
+        edited = [page[0],post(1998,3,now)]
+        get = AsyncMock(side_effect=[page,page,edited])
+        client = SimpleNamespace(is_connected=lambda:True,get_messages=get)
+        handler = AsyncMock()
+        with patch('telegram_runtime.asyncio.sleep',side_effect=[None,None,asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await priority_history(client,resolver,lambda c:True,handler,
+                                       lambda m:m.id!=1999,{'telegram':'online'})
+        self.assertEqual([call.args[0].message.id for call in handler.await_args_list],[1998,1998])
+        self.assertTrue(handler.await_args.args[0].from_history)
+        get.assert_awaited_with(channel,limit=3)
+
+    async def test_flood_wait_and_disabled(self):
+        from unittest.mock import patch
+        from telegram_runtime import priority_history
+        exc = RuntimeError()
+        exc.seconds = 80
+        client = SimpleNamespace(is_connected=lambda:True,get_messages=AsyncMock(side_effect=exc))
+        resolver = SimpleNamespace(cache={5:SimpleNamespace(broadcast=True,username='deldaet')})
+        for enabled in (False,True):
+            with patch('telegram_runtime.asyncio.sleep',side_effect=asyncio.CancelledError) as delay:
+                with self.assertRaises(asyncio.CancelledError):
+                    await priority_history(client,resolver,lambda c:enabled,AsyncMock(),bool,{'telegram':'online'})
+                self.assertEqual(client.get_messages.await_count,int(enabled))
+                if enabled:
+                    self.assertGreater(delay.await_args.args[0],80)
+
+    def test_index_handles_external_and_admin_changes(self):
+        import sqlite3, tempfile
+        from contextlib import closing
+        from telegram_runtime import SourceIndex
+        with tempfile.TemporaryDirectory() as d, closing(sqlite3.connect(d+'/test.db')) as db:
+            db.execute('CREATE TABLE channels(name TEXT)')
+            db.executemany('INSERT INTO channels VALUES(?)',[(str(i),) for i in range(482)])
+            db.commit()
+            loads = []
+            def load():
+                loads.append(1)
+                return [r[0] for r in db.execute('SELECT name FROM channels')]
+            index = SourceIndex(db, load, lambda name:[name])
+            for _ in range(1000):
+                self.assertEqual(len(index.current()),482)
+            self.assertEqual(len(loads),1)
+            db.execute("DELETE FROM channels WHERE name='1'")
+            db.commit()
+            self.assertNotIn('1',index.current())
+            with closing(sqlite3.connect(d+'/test.db')) as other, other:
+                other.execute("INSERT INTO channels VALUES('new')")
+            self.assertIn('new',index.current())
