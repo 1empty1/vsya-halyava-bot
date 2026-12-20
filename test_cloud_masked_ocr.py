@@ -29,12 +29,25 @@ class MaskedOCRTests(unittest.TestCase):
      cv2.circle(image,(x,y),14,(shade,)*3,-1)
     else:
      cv2.rectangle(image,(x-40,y-37),(x+40,y+38),(10,140,230),-1)
+     cv2.rectangle(image,(x-6,y-16),(x+6,y-4),(0,220,255),-1)
   photo=cv2.imencode('.jpg',image)[1]
   sheet=barrel_sheet(photo,[4]*3)
   self.assertIsNotNone(sheet)
+  self.assertIsNotNone(barrel_sheet(photo,[4]*3,paired=True))
   grid=cv2.imdecode(np.frombuffer(sheet,np.uint8),0)
   np.testing.assert_allclose(grid[72::144,72::144].flatten(),20+15*np.arange(12),atol=6)
   self.assertIsNone(barrel_sheet(photo,[4]*2))
   self.assertIsNone(barrel_sheet(cv2.imencode('.jpg',image*0)[1],[4]*3))
+
+ def test_paired_grid_and_bad_count(self):
+  from cloud_ocr import parse_puzzle
+  codes=['MD-2787-5M26-****','MD-27V7-GNAJ-****','MD-3P4K-M4CE-****']
+  names=['Cache','Cobblestone','Кейс Брелоков']
+  data=['TAXM','LCPC','RKQF','WVBD','EVHT','DA0N']
+  rows=parse_puzzle(codes,names,data,True)
+  self.assertEqual([x['chests'][-4:] for x in rows],data[1::2])
+  self.assertEqual([x['barrels'][-4:] for x in rows],data[::2])
+  with self.assertRaises(ValueError):parse_puzzle(codes,names,data[:-1],True)
+  self.assertEqual(rows,parse_puzzle(codes,names,dict(chests=data[1::2],barrels=data[::2]),False))
 
 if __name__=='__main__':unittest.main()

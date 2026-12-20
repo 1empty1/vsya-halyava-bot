@@ -167,7 +167,7 @@ def parse_masked_suffixes(masked_codes,case_names,values):
         result.append({'code':full,'case':case})
     return result
 
-def barrel_sheet(photo, expected):
+def barrel_sheet(photo, expected, *, paired=False):
     """Isolate the raised barrel lids above the shorter chest icons."""
     import cv2
     import numpy as np
@@ -183,7 +183,8 @@ def barrel_sheet(photo, expected):
         raise ValueError('Invalid puzzle image')
     width = 768
     image = cv2.resize(image, (width, round(image.shape[0]*width/image.shape[1])))
-    orange = cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV),
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    orange = cv2.inRange(hsv,
                          (3, 90, 90), (34, 255, 255))
     bands = [(a,b) for a,b in spans((orange > 0).sum(axis=1) > 28)
              if 44 <= b-a <= 165]
@@ -203,7 +204,21 @@ def barrel_sheet(photo, expected):
             tile = image[top+round(h*.24):top+round(h*.85), max(0,x-r):x+r]
             tiles.append(cv2.resize(tile, (144,144), interpolation=cv2.INTER_CUBIC))
         rows.append(np.hstack(tiles))
-    if len(rows) != len(expected):
+        if paired:
+            # Each chest has a square yellow lock just above the glyph.
+            locks = cv2.inRange(hsv[top:bottom], (20,140,190), (40,255,255))
+            stats = cv2.connectedComponentsWithStats(locks)[2][1:]
+            xs = sorted(int(x+w//2) for x,y,w,d,area in stats
+                        if .07*h <= w <= .19*h and .07*h <= d <= .19*h
+                        and .7 < w/d < 1.4 and .26*h < y < .44*h
+                        and area > .004*h*h)
+            if len(xs) != 4 or min(np.diff(sorted(xs+centers))) < .53*h:
+                return None
+            r = round(h*.34)
+            tiles = [image[top+round(h*.44):top+round(h*.96), max(0,x-r):x+r] for x in xs]
+            rows.append(np.hstack([cv2.resize(t,(180,144),interpolation=cv2.INTER_CUBIC) for t in tiles]))
+            rows[-2] = cv2.copyMakeBorder(rows[-2],0,0,72,72,cv2.BORDER_CONSTANT,value=(255,255,255))
+    if len(rows) != len(expected) * (2 if paired else 1):
         return None
     return cv2.imencode('.jpg', np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY,96])[1].tobytes()
 
@@ -224,15 +239,16 @@ def recognize_masked(path,key,masked_codes,case_names):
             'Do not repeat the prefix. Never infer illegible symbols; return an empty string for an unreadable suffix. '
             'Return a JSON array of strings only, with exactly '+str(len(masked_codes))+' entries. '
             'Expected suffix lengths: '+', '.join(map(str,expected))+'.\n'+pairs)
-    sheet = barrel_sheet(photo, expected)
+    sheet = barrel_sheet(photo, expected, paired=True)
     if sheet:
-        prompt = ('Read the grid of cropped letters, four characters per row. '
-                  'Read left to right, rows from top to bottom. Return only a JSON array '
-                  f'of {len(expected)} uppercase strings. Use an empty string for an unclear row.')
+        prompt = ('Read four characters per row left to right, rows top to bottom. '
+                  'Slashed oval is digit 0. A Q has a tail. Return only a JSON array '
+                  f'of {2*len(expected)} uppercase strings. Use an empty string for an unclear row.')
     else:
-        prompt += (' If a row mixes barrels and treasure chests, read ONLY the letters on '
-                   'the tall round barrels left to right. Ignore all square treasure chests. '
-                   'If the barrel count is wrong return an empty string for that row.')
+        prompt += (' EXCEPTION: if the image has rows of barrels and treasure chests, '
+                   'return a JSON object with keys "barrels" and "chests", each an array of suffixes '
+                   'in case order. Read only tall barrels for barrels and only square chests for chests, '
+                   'left to right. Slashed oval is digit 0. Do not combine the two groups.')
     encoded = base64.b64encode(sheet or photo).decode()
     async def call():
         async with aiohttp.ClientSession(trace_configs=[trace()], trust_env=True,timeout=aiohttp.ClientTimeout(total=25)) as session:
@@ -245,5 +261,19 @@ def recognize_masked(path,key,masked_codes,case_names):
                 response.raise_for_status();data=await response.json()
                 text=data['choices'][0]['message']['content'].strip()
                 values=json.loads(re.sub(r'^```(?:json)?\s*|\s*```$','',text))
-                return parse_masked_suffixes(masked_codes,case_names,values)
+                return parse_puzzle(masked_codes,case_names,values,bool(sheet))
     return asyncio.run(call())
+
+
+def parse_puzzle(codes, names, values, paired):
+    if paired:
+        if not isinstance(values, list) or len(values) != len(codes)*2:
+            raise ValueError('Puzzle row count mismatch')
+        values = {'barrels':values[::2], 'chests':values[1::2]}
+    if isinstance(values, list):
+        return parse_masked_suffixes(codes, names, values)
+    if not isinstance(values, dict):
+        raise ValueError('Invalid puzzle response')
+    barrels = parse_masked_suffixes(codes, names, values.get('barrels'))
+    chests = parse_masked_suffixes(codes, names, values.get('chests'))
+    return [dict(b, barrels=b['code'], chests=c['code']) for b,c in zip(barrels,chests)]

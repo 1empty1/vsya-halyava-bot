@@ -122,6 +122,25 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   self.assertTrue(service.enqueue(m,103,'Team1uke','Source'))
   self.assertEqual(service.queue.qsize(),3)
 
+ async def test_puzzle_variants_copyable_and_hint_first(self):
+  from promo_ocr import puzzle_hint
+  from telethon.extensions.html import parse
+  from telethon.tl.types import MessageEntityCode
+  self.assertIsNone(puzzle_hint('Буквы на сундуках или бочках'))
+  self.assertIsNone(puzzle_hint('Символы на фото'))
+  for hint,first in [('ПРАВИЛЬНЫЕ СИМВОЛЫ НА СУНДУКАХ,','LCPC'),('Буквы в бочках','TAXM'),('', 'LCPC')]:
+   client=SimpleNamespace(send_file=AsyncMock())
+   service=PhotoPromos(client,100,set(),lambda *x:None,{})
+   service.recognize=AsyncMock(return_value=[dict(case='Cache',chests='MD-2787-5M26-LCPC',barrels='MD-2787-5M26-TAXM')])
+   caption='Cache MD-2787-5M26-**** '+hint
+   codes=await service.read_post([1],caption,{},(5,4))
+   await service.publish(codes,4,'magicproverka','Test',photos=[1],caption=caption)
+   text,entities=parse(client.send_file.await_args.kwargs['caption'])
+   self.assertEqual(sum(isinstance(e,MessageEntityCode) for e in entities),2)
+   self.assertEqual(text.count('по подсказке'),int(bool(hint)))
+   self.assertEqual(text.split('MD-2787-5M26-')[1][:4],first)
+   self.assertEqual(service.seen,{'MD-2787-5M26-'+first})
+
  async def test_live_masked_post_preempts_recovery_and_resumes(self):
   service=PhotoPromos(None,0,set(),lambda *x:None,{})
   entered=asyncio.Event()

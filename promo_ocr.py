@@ -48,6 +48,29 @@ def caption_cases(text, count=None):
 def masked_codes_from_caption(text):
     return list(dict.fromkeys(m.group().upper() for m in MASKED_CODE.finditer(text or '')))
 
+def puzzle_hint(caption):
+    targets = set()
+    for line in (caption or '').lower().splitlines():
+        if re.search(r'\b(?:не|кроме|игнориру\w*|неправильн\w*)\b', line):
+            continue
+        if not re.search(r'\b(?:правильн|нужн|символ|букв|знак|бери|брать|ввод|читай|смотр|код)\w*', line):
+            continue
+        if re.search(r'\bсундук\w*|\bсундуч\w*',line):
+            targets.add('chests')
+        if re.search(r'\bбоч(?:к|ек|он)\w*',line):
+            targets.add('barrels')
+    return next(iter(targets)) if len(targets)==1 else None
+
+
+def puzzle_order(codes, caption):
+    hint = puzzle_hint(caption)
+    for item in codes:
+        if isinstance(item,dict) and 'chests' in item and 'barrels' in item:
+            item['hint'] = hint
+            item['code'] = item[hint or 'chests']
+    return codes
+
+
 def linked_case_names(text, labels, count):
     """Case link labels in visible caption order, paired to masked codes."""
     entries=[]
@@ -242,7 +265,18 @@ class PhotoPromos:
         for code in display:
             case_url=next((item.get('case_url','') for item in codes if isinstance(item,dict) and item.get('code')==code),'')
             terms = feed.caption_terms(caption, records.get(code))
-            lines.append(feed.promo_block(code, records.get(code), case_url, terms=terms))
+            block = feed.promo_block(code, records.get(code), case_url, terms=terms)
+            item = next((c for c in codes if isinstance(c,dict) and c.get('code')==code), {})
+            if 'chests' in item and 'barrels' in item:
+                labels = {'chests':'Сундуки', 'barrels':'Бочки'}
+                hint = item.get('hint')
+                order = ('barrels','chests') if hint=='barrels' else ('chests','barrels')
+                choices = []
+                for key in order:
+                    label = labels[key] + (' · по подсказке' if key==hint else '')
+                    choices.append(f"{label}  <code>{html.escape(item[key])}</code>")
+                block = block.replace(f'🔑 <code>{code}</code>', '\n'.join(choices), 1)
+            lines.append(block)
         text=feed.magic_post('TELEGRAM', title or username or chat_id, link, lines,
                              '📷 Распознано с картинки · Проверь 0/O и 1/I')
         if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
@@ -283,7 +317,7 @@ class PhotoPromos:
         else:
             for photo in photos:
                 codes.extend(await self.recognize(photo,caption_names=caption_names,post=post))
-        return codes
+        return puzzle_order(codes, caption)
 
     async def process_queue(self):
         while True:
