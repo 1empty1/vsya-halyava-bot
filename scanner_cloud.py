@@ -11,10 +11,11 @@ import re
 import time
 import sqlite3
 import aiohttp
+from bandwidth import trace, traffic
 from queue import Queue
 from twitchio.ext import commands
 from telethon import TelegramClient, events
-from telethon.network.connection import ConnectionTcpMTProxyRandomizedIntermediate
+from telegram_runtime import MeteredConnection
 import os
 from telegram_runtime import ChatResolver, TimedTelegramClient, supervise_telegram, setup_timing_log, event_age, telegram_status
 from promo_hints import resolve_masked_promo
@@ -1119,7 +1120,7 @@ class TwitchScanner(commands.Bot):
 
 async def vk_scanner(msg_queue, tg_client, outbox):
     msg_queue.put('[VK] Инициализация сканера...\n')
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(trace_configs=[trace()]) as session:
         while True:
             vk_channels = get_channels('VK')
             if not vk_channels:
@@ -1200,12 +1201,12 @@ async def vk_scanner(msg_queue, tg_client, outbox):
                                                 msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ VK]: {e}\n')
                 except Exception as e:
                     pass
-            await asyncio.sleep(3)
+            await asyncio.sleep(8 * traffic.factor)
 
 async def start_scanners(msg_queue, runtime=None):
     timing_log = setup_timing_log(os.path.join(APP_DIR, 'telegram_timing.log'))
     twitch_bot = TwitchScanner(msg_queue)
-    tg_client = TimedTelegramClient(StringSession(os.environ['TG_STRING_SESSION']), TG_API_ID, TG_API_HASH, timeout=8, request_retries=3, connection_retries=2, retry_delay=1, catch_up=True)
+    tg_client = TimedTelegramClient(StringSession(os.environ['TG_STRING_SESSION']), TG_API_ID, TG_API_HASH, connection=MeteredConnection, timeout=8, request_retries=3, connection_retries=2, retry_delay=1, catch_up=True)
     if runtime is not None:
         runtime['scanner_telegram_client'] = tg_client
     twitch_bot.tg_client = tg_client

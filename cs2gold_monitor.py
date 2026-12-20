@@ -1,6 +1,7 @@
 """Poll the next public CS2Gold raffle and notify the Telegram group once."""
 
 import asyncio
+from bandwidth import traffic
 import logging
 import sqlite3
 from pathlib import Path
@@ -152,4 +153,4 @@ class CS2GoldRaffleMonitor:
                     "CS2Gold raffle check failed: %s",
                     type(exc).__name__,
                 )
-            await self.sleep(self.poll_interval)
+            await self.sleep(self.poll_interval * min(traffic.factor, 4))

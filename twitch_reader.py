@@ -4,6 +4,7 @@ import logging
 import time
 from types import SimpleNamespace
 import aiohttp
+from bandwidth import trace
 
 log = logging.getLogger('twitch-reader')
 MAX_CHANNELS = 90
@@ -90,23 +91,20 @@ class Reader:
 
     async def live_channels(self, session):
         live = set()
-        query = 'query($login:String!){user(login:$login){stream{id}}}'
-        for i in range(0,len(self.scanner.all_channels),30):
-            batch = self.scanner.all_channels[i:i+30]
-            async with session.post('https://gql.twitch.tv/gql',headers={'Client-Id':'kimne78kx3ncx6brgo4mv6wki5h1ko'},
-                                    json=[{'query':query,'variables':{'login':n}} for n in batch]) as response:
+        query = 'query($names:[String!]!){users(logins:$names){login stream{id}}}'
+        for i in range(0, len(self.scanner.all_channels), 80):
+            batch = self.scanner.all_channels[i:i+80]
+            async with session.post('https://gql.twitch.tv/gql',
+                                    headers={'Client-Id':'kimne78kx3ncx6brgo4mv6wki5h1ko'},
+                                    json={'query': query, 'variables': {'names': batch}}) as response:
                 response.raise_for_status()
-                data = await response.json()
-            if not isinstance(data,list) or len(data)!=len(batch):
-                raise ValueError('Invalid Twitch channel response')
-            for name,item in zip(batch,data):
-                if item.get('errors'):
-                    raise ValueError('Twitch channel query failed')
-                user = (item.get('data') or {}).get('user')
-                if user is None:
-                    self.unavailable.add(name)
-                if (user or {}).get('stream'):
-                    live.add(name)
+                result = await response.json()
+            users = (result.get('data') or {}).get('users')
+            if result.get('errors') or not isinstance(users, list):
+                raise ValueError('Twitch channel query failed')
+            for user in users:
+                if user and user.get('stream'):
+                    live.add(user['login'].lower())
         return live
 
     async def reconcile(self, session):
@@ -190,7 +188,7 @@ class Reader:
                 self.status['twitch_message_queue_depth'] = self.queue.qsize()
 
     async def run(self):
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+        async with aiohttp.ClientSession(trace_configs=[trace()], timeout=aiohttp.ClientTimeout(total=30)) as session:
             async with session.get('https://id.twitch.tv/oauth2/validate',headers={'Authorization':'OAuth '+self.token.removeprefix('oauth:')}) as response:
                 response.raise_for_status()
                 self.nick = (await response.json())['login'].lower()

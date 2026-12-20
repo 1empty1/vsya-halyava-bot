@@ -17,7 +17,10 @@ def migrate(database):
             return json.load(response)
 
     for filename, name in [('state.enc', 'bot'), ('scanner.enc', 'scanner')]:
-        if database.load(name) is not None:
+        with database.connection() as conn, conn.cursor() as cursor:
+            cursor.execute('SELECT 1 FROM halyava_revisions WHERE name=%s UNION ALL SELECT 1 FROM halyava_state WHERE name=%s', (name, name))
+            present = cursor.fetchone()
+        if present:
             continue
         item = github('/contents/' + filename)
         if item.get('encoding') != 'base64':

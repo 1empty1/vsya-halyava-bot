@@ -159,6 +159,12 @@ def render(admin, owner, screen, brand=None, page=0):
             'Webhook  ·  ' + ('повтор' if app.get('healthy') is False else 'в норме'),
             'Сохранение бота  ·  ' + ('повтор' if app.get('checkpoint_healthy') is False else 'в норме'),
             'Копия сканера  ' + clock(s.get('checkpoint_at')))
+        from bandwidth import traffic
+        text += '\n\n' + card('📶 Исходящий трафик · оценка UTC',
+            f'Сегодня {traffic.day_bytes/1e6:.1f} МБ  ·  Месяц {traffic.month_bytes/1e9:.2f} ГБ',
+            f'Интервал фоновых проверок ×{traffic.factor}',
+            'По сервисам, без сетевых накладных расходов',
+            *(f'{name}  {size/1e6:.1f} МБ' for name, size in traffic.by_source.most_common()))
         text += '\n\n' + youtube_card(s)
         rows = [[b('🕘 Операции','jobs'), b('📷 OCR','ocr')]]
     elif screen == 'ocr':

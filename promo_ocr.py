@@ -134,6 +134,8 @@ class OCRWorker:
                         if not line:
                             raise BrokenPipeError('OCR worker exited')
                         result = json.loads(line)
+                        from bandwidth import traffic
+                        traffic.add('OCR', result.pop('ocr_sent', 0))
                 except (ConnectionError, json.JSONDecodeError):
                     await self.close()
                     if attempt:
@@ -422,6 +424,8 @@ def main():
                     pass
         except Exception as exc:
             result = {'error': type(exc).__name__}
+        from bandwidth import traffic
+        result['ocr_sent'] = traffic.by_source.pop('OCR', 0)
         print(json.dumps(result), flush=True)
         if result.get('backend') == 'local' or 'error' in result:
             return

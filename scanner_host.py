@@ -44,7 +44,7 @@ class StatusQueue:
                 log.warning('Scanner error: %s', text.strip())
 
 async def start(app):
-    from web import Checkpoints
+    from incremental import RowCheckpoint as Checkpoints
     directory = Path(os.getenv('SCANNER_DATA_DIR', '/tmp/halyava'))
     directory.mkdir(parents=True, exist_ok=True)
     path = directory/'scanner.sqlite3'
@@ -88,9 +88,11 @@ async def start(app):
             try:
                 await checkpoint.save(store)
                 status['checkpoint_at'] = int(time.time())
+                status['storage_ok'] = True
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                status['storage_ok'] = False
                 log.warning('Scanner checkpoint retry: %s', type(exc).__name__)
             await asyncio.sleep(30)
 

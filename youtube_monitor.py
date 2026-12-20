@@ -1,5 +1,6 @@
 """Public upload feeds. Only confirmed regular videos can publish raffle IDs."""
 import asyncio
+from bandwidth import traffic
 import json
 import logging
 import re
@@ -227,7 +228,8 @@ class Monitor:
 
     async def run(self):
         while True:
-            deadline = time.monotonic() + INTERVAL
+            self.status['youtube_interval'] = INTERVAL * traffic.factor
+            deadline = time.monotonic() + self.status['youtube_interval']
             try:
                 await self.cycle()
                 await self.retry_failed(deadline)

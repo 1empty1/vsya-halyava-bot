@@ -44,10 +44,7 @@ class WebhookReliabilityTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
 
     async def test_snapshot_restores_and_detects_other_sqlite_connections(self):
-        class MemoryDatabase:
-            def __init__(self): self.data = {}
-            def write(self, name, encrypted): self.data[name] = encrypted
-            def load(self, name): return self.data.get(name)
+        from test_incremental import MemoryRows as MemoryDatabase
         old = os.environ.get('STATE_ENCRYPTION_KEY')
         os.environ['STATE_ENCRYPTION_KEY'] = Fernet.generate_key().decode()
         try:

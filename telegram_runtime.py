@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 
 from telethon import TelegramClient, errors
+from telethon.network.connection import ConnectionTcpFull
+from bandwidth import traffic
 from telethon.tl.functions.updates import GetStateRequest
 
 
@@ -32,6 +34,12 @@ def telegram_status(message):
         if f'[TG STATE] {marker}' in message:
             return state
     return None
+
+
+class MeteredConnection(ConnectionTcpFull):
+    def _send(self, data):
+        super()._send(data)
+        traffic.add('Telegram MTProto', len(data) + 12)
 
 
 class TimedTelegramClient(TelegramClient):

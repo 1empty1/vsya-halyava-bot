@@ -1,65 +1,44 @@
-"""Render Free webhook with encrypted remote SQLite checkpoints."""
+"""Render webhook with encrypted incremental PostgreSQL storage."""
 import asyncio
 import json
 import hmac
 import logging
 import os
-import sqlite3
 import threading
 import time
-import zlib
-import uuid
+from contextlib import contextmanager
 from pathlib import Path
 import aiohttp
 import psycopg2
 from aiohttp import web
-from cryptography.fernet import Fernet
+from incremental import PostgresRows, RowCheckpoint as Checkpoints
+from bandwidth import traffic, trace
 from bot import Bot, Store, APIError
 log = logging.getLogger('halyava')
 
-class Checkpoints:
-    def __init__(self, database, name='bot'):
-        self.database = database
-        self.name = name
-        self.cipher = Fernet(os.environ['STATE_ENCRYPTION_KEY'].encode())
-        self.lock = asyncio.Lock()
-        self.saved_changes = -1
-
-    async def restore(self, path):
-        encrypted = await asyncio.to_thread(self.database.load, self.name)
-        if encrypted is None:
-            raise RuntimeError('Required migrated state is missing: '+self.name)
-        raw = self.cipher.decrypt(encrypted)
-        if raw.startswith(b'Z'):
-            raw = zlib.decompress(raw[1:])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-
-    async def save(self, store):
-        async with self.lock:
-            changes = (store.db.total_changes, store.db.execute('PRAGMA data_version').fetchone()[0])
-            if changes == self.saved_changes:
-                return
-            snapshot = sqlite3.connect(':memory:')
-            try:
-                store.db.backup(snapshot)
-                snapshot.execute('PRAGMA journal_mode=DELETE')
-                encrypted = self.cipher.encrypt(b'Z' + zlib.compress(snapshot.serialize(), 6))
-            finally:
-                snapshot.close()
-            await asyncio.to_thread(self.database.write, self.name, encrypted)
-            self.saved_changes = changes
-
-
-class SnapshotDatabase:
-    """Atomic encrypted snapshots in PostgreSQL, off the event loop."""
+class SnapshotDatabase(PostgresRows):
+    """Reuse a single PostgreSQL session across both stores."""
     def __init__(self, database_url):
         self.database_url = database_url
         self.lock = threading.RLock()
+        self.shared = None
+
+    @contextmanager
+    def connection(self):
+        with self.lock:
+            if self.shared is None or self.shared.closed:
+                self.shared = self._connect()
+            try:
+                with self.shared:
+                    yield self.shared
+            except psycopg2.Error:
+                self.close()
+                raise
 
     def _connect(self):
         return psycopg2.connect(self.database_url, sslmode='require', connect_timeout=10,
-                               options='-c statement_timeout=15000',
+                               options='-c statement_timeout=15000 -c idle_in_transaction_session_timeout=30000', keepalives=1, keepalives_idle=30,
+                               keepalives_interval=10, keepalives_count=3,
                                application_name='halyava-bot')
 
     def create_table(self):
@@ -94,12 +73,16 @@ class SnapshotDatabase:
                 connection.close()
 
     def close(self):
-        pass
+        with self.lock:
+            if self.shared is not None:
+                self.shared.close()
+                self.shared = None
 
 async def startup(app):
-    app['session'] = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35))
+    app['session'] = aiohttp.ClientSession(trace_configs=[trace()], timeout=aiohttp.ClientTimeout(total=35))
     app['snapshot_db'] = SnapshotDatabase(os.environ['DATABASE_URL'])
     await asyncio.to_thread(app['snapshot_db'].create_table)
+    await asyncio.to_thread(app['snapshot_db'].init_rows)
     from migrate_state import migrate
     await asyncio.to_thread(migrate, app['snapshot_db'])
     checkpoint = Checkpoints(app['snapshot_db'], 'bot')
@@ -120,7 +103,8 @@ async def startup(app):
     app['persist_event'] = asyncio.Event()
     app['checkpoint_healthy'] = True
     app['healthy'] = True
-    checkpoint.saved_changes = (store.db.total_changes, store.db.execute('PRAGMA data_version').fetchone()[0])
+    traffic.start(store)
+    app['traffic_worker'] = asyncio.create_task(traffic.monitor(app))
     from promo_ocr import OCRWorker
     app['ocr_worker'] = OCRWorker()
     app['worker'] = asyncio.create_task(deliver(app))
@@ -231,9 +215,15 @@ async def deliver(app):
 
 async def health(request):
     healthy = request.app.get('healthy', False) and request.app.get('checkpoint_healthy', True)
+    healthy = healthy and request.app.get('scanner_status', {}).get('storage_ok', True)
     return web.json_response({'status': 'ok' if healthy else 'retrying'}, status=200 if healthy else 503)
 
 async def cleanup(app):
+    if 'traffic_worker' in app:
+        app['traffic_worker'].cancel()
+        await asyncio.gather(app['traffic_worker'], return_exceptions=True)
+        traffic.update()
+        app['store'].set('traffic_v1', json.dumps(traffic.report()))
     if app.get('admin_worker'):
         app['admin_worker'].cancel()
         await asyncio.gather(app['admin_worker'], return_exceptions=True)
@@ -266,7 +256,7 @@ def make_app():
     async def scanner_status(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),os.environ['WEBHOOK_SECRET']):
             raise web.HTTPUnauthorized()
-        return web.json_response(request.app.get('scanner_status', {'enabled': False}))
+        return web.json_response({**request.app.get('scanner_status', {'enabled': False}), 'traffic': traffic.report()})
     app.router.add_get('/scanner-status', scanner_status)
     async def channels_audit(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
