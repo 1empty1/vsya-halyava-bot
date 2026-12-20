@@ -122,6 +122,37 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   self.assertTrue(service.enqueue(m,103,'Team1uke','Source'))
   self.assertEqual(service.queue.qsize(),3)
 
+ async def test_live_masked_post_preempts_recovery_and_resumes(self):
+  service=PhotoPromos(None,0,set(),lambda *x:None,{})
+  entered=asyncio.Event()
+  calls=[]
+  async def recognize(photo,*args,**kwargs):
+   calls.append(photo.id)
+   if len(calls)==1:
+    entered.set()
+    await asyncio.Event().wait()
+   if photo.id==2:
+    self.assertEqual(args,(['MD-AAAA-BBBB-****'],['']))
+   return []
+  service.recognize=recognize
+  service.publish=AsyncMock()
+  def enqueue(n,background):
+   msg=SimpleNamespace(id=n,photo=SimpleNamespace(id=n),raw_text='MD-AAAA-BBBB-****' if n==2 else '')
+   return service.enqueue(msg,5,'magicproverka','Source',{},recovery=background)
+  enqueue(1,True)
+  task=asyncio.create_task(service.process_queue())
+  try:
+   await asyncio.wait_for(entered.wait(),2)
+   enqueue(3,False)
+   enqueue(2,False)
+   await asyncio.wait_for(service.queue.join(),2)
+   self.assertEqual(calls,[1,2,3,1])
+   self.assertEqual(service.publish.await_count,3)
+   self.assertTrue(service.status['ocr_live_seen'])
+  finally:
+   task.cancel()
+   with self.assertRaises(asyncio.CancelledError):await task
+
  async def test_restart_recovers_recent_allowed_sources_only(self):
   import time
   from datetime import datetime, timezone
@@ -131,5 +162,5 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   service=PhotoPromos(client,0,set(),lambda *x:None,{})
   await service.recover(lambda entity:entity.username=='magicproverka')
   self.assertEqual(service.queue.qsize(),1)
-  self.assertEqual((await service.queue.get())[0][1],4)
+  self.assertEqual((await service.queue.get())[2][0][1],4)
   client.get_messages.assert_awaited_once()

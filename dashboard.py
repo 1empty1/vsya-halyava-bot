@@ -171,7 +171,9 @@ def render(admin, owner, screen, brand=None, page=0):
         text = card('📷 Распознавание · ' + state('ocr'), 'Обработка  ' + value('ocr_backend'),
             f"В очереди  {s.get('ocr_pending',0)}   ·   Кодов с запуска  {s.get('ocr_codes_sent',0)}",
             'Последнее фото  ' + clock(s.get('ocr_last_processed_at')),
-            'Время обработки  ' + (value('ocr_last_seconds') + ' с' if 'ocr_last_seconds' in s else '—'))
+            'Время обработки  ' + (value('ocr_last_seconds') + ' с' if 'ocr_last_seconds' in s else '—'),
+            f"Ожидание  {s.get('ocr_wait_seconds','—')} с  ·  Всего  {s.get('ocr_total_seconds','—')} с",
+            'Новый пост' if s.get('ocr_live_seen') else 'Восстановление' if 'ocr_total_seconds' in s else '')
         text += '\n\n<b>Каналы OCR</b>\n' + '\n'.join('@'+x for x in sorted(OCR_CHANNELS))
         if s.get('ocr_last_error'):
             text += '\n\nПоследняя ошибка  ' + value('ocr_last_error')

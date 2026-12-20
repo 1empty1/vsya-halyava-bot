@@ -160,23 +160,37 @@ class PhotoPromos:
     def __init__(self, client, destination, seen, save_promo, status, worker=None):
         self.worker = worker or OCRWorker()
         self.client,self.destination,self.seen,self.save_promo,self.status=client,destination,seen,save_promo,status
-        self.queue=asyncio.Queue(maxsize=20)
+        # At most 4 x 10 historical posts plus room for live arrivals.
+        self.queue = asyncio.PriorityQueue(maxsize=64)
+        self.sequence = 0
+        self.background_read = None
         self.accepted=OrderedDict()
         self.status['ocr']='ready'
 
-    def enqueue(self, message, chat_id, username, title, case_labels=None):
+    def enqueue(self, message, chat_id, username, title, case_labels=None, *, recovery=False):
         if (username or '').lower() not in OCR_CHANNELS:
             return False
         photos=photos_for_message(message)
         if not photos:return False
-        key=(chat_id,message.id,tuple(getattr(p,'id',None) for p in photos))
+        key=(username.lower(),message.id,tuple(getattr(p,'id',None) for p in photos))
         if key in self.accepted:return False
         if case_labels is None:case_labels=text_link_labels(message)
-        try:self.queue.put_nowait((key,photos,chat_id,username,title,getattr(message,'raw_text','') or getattr(message,'message','') or '',case_labels,time.monotonic()))
+        caption = getattr(message,'raw_text','') or getattr(message,'message','') or ''
+        priority = 2 if recovery else (0 if MASKED_CODE.search(caption) else 1)
+        self.sequence += 1
+        job = (key,photos,chat_id,username,title,caption,case_labels,time.monotonic())
+        try:
+            # Reserve one slot for the interrupted background job.
+            if self.queue.qsize() >= self.queue.maxsize - 1:
+                raise asyncio.QueueFull
+            self.queue.put_nowait((priority, self.sequence, job))
         except asyncio.QueueFull:
             self.status['ocr_last_error']='queue_full'
             log.warning('Photo OCR queue full; post=%s chat=%s',message.id,chat_id)
             return False
+        if not recovery and self.background_read is not None:
+            if not self.background_read.cancelling():
+                self.background_read.cancel()
         self.accepted[key]=None
         while len(self.accepted)>2000:self.accepted.popitem(last=False)
         self.status['ocr_pending']=self.queue.qsize()
@@ -192,7 +206,7 @@ class PhotoPromos:
                 messages = await self.client.get_messages(entity, limit=10)
                 for message in reversed(messages):
                     if time.time() - message.date.timestamp() <= 7200:
-                        self.enqueue(message, entity.id, username, getattr(entity, 'title', username))
+                        self.enqueue(message, entity.id, username, getattr(entity, 'title', username), recovery=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -212,8 +226,8 @@ class PhotoPromos:
                      *post, result.get('backend', 'local'), download_seconds, time.monotonic() - started,
                      result.get('timings', {}), result.get('fallback_reason', ''), result.get('peak_rss_mb', 'unknown'),
                      result.get('rss_mb', 'unknown'))
-            self.status['ocr_backend']=result.get('backend','local')
-            self.status['ocr_fallback_reason']=result.get('fallback_reason','')
+            self.last_backend = result.get('backend','local')
+            self.last_fallback = result.get('fallback_reason','')
             return result['codes']
 
     async def publish(self,codes,post_id,username,title,chat_id=None,photos=None,caption=""):
@@ -258,21 +272,41 @@ class PhotoPromos:
             async with self.worker.lock:
                 await self.worker.close()
 
+    async def read_post(self, photos, caption, case_labels, post):
+        codes = []
+        masked=masked_codes_from_caption(caption) if len(photos)==1 else []
+        linked_names=linked_case_names(caption,case_labels,len(masked)) if masked else []
+        caption_names = caption_cases(caption) if len(photos) == 1 else []
+        if masked:
+            linked_names = linked_names or [''] * len(masked)
+            codes=await self.recognize(photos[0],masked,linked_names,post=post)
+        else:
+            for photo in photos:
+                codes.extend(await self.recognize(photo,caption_names=caption_names,post=post))
+        return codes
+
     async def process_queue(self):
         while True:
-            key,photos,chat_id,username,title,caption,case_labels,queued_at=await self.queue.get()
+            item = await self.queue.get()
+            priority, _, job = item
+            key,photos,chat_id,username,title,caption,case_labels,queued_at = job
             self.status['ocr']='processing';start=time.monotonic()
-            codes=[]
             try:
-                masked=masked_codes_from_caption(caption) if len(photos)==1 else []
-                linked_names=linked_case_names(caption,case_labels,len(masked)) if masked else []
-                post = (chat_id, key[1])
-                caption_names = caption_cases(caption) if len(photos) == 1 else []
-                if masked and linked_names:
-                    codes=await self.recognize(photos[0],masked,linked_names,post=post)
+                read = self.read_post(photos, caption, case_labels, (chat_id,key[1]))
+                if priority == 2:
+                    # Only recognition is interruptible. Never cancel a send.
+                    self.background_read = asyncio.create_task(read)
+                    try:
+                        codes = await self.background_read
+                    except asyncio.CancelledError:
+                        if asyncio.current_task().cancelling():
+                            raise
+                        self.queue.put_nowait(item)
+                        continue
+                    finally:
+                        self.background_read = None
                 else:
-                    for photo in photos:
-                        codes.extend(await self.recognize(photo,caption_names=caption_names,post=post))
+                    codes = await read
                 names=caption_cases(caption,len(codes)) if len(photos)==1 else []
                 if names:
                     codes=[dict(item,case=name) if isinstance(item,dict) else {'code':item,'case':name} for item,name in zip(codes,names)]
@@ -289,9 +323,15 @@ class PhotoPromos:
                     except Exception:
                         if attempt==2:raise
                         await asyncio.sleep(5)
-                self.status['ocr_last_processed_at']=int(time.time())
-                self.status['ocr_last_seconds']=round(time.monotonic()-start,1)
                 finished = time.monotonic()
+                if priority != 2 or not self.status.get('ocr_live_seen'):
+                    self.status.update(ocr_last_processed_at=int(time.time()),
+                        ocr_backend=getattr(self, 'last_backend', 'unknown'),
+                        ocr_fallback_reason=getattr(self, 'last_fallback', ''),
+                        ocr_live_seen=priority != 2,
+                        ocr_last_seconds=round(finished-start, 1),
+                        ocr_wait_seconds=round(start-queued_at, 2),
+                        ocr_total_seconds=round(finished-queued_at, 2))
                 log.info('Photo OCR chat=%s post=%s codes=%s elapsed=%.1fs queue=%.3fs publish=%.3fs telegram_message_id=%s',
                          chat_id,key[1],len({c['code'] if isinstance(c,dict) else c for c in codes}),
                          finished-start,start-queued_at,finished-send_started,published_id)
