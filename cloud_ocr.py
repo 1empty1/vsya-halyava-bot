@@ -167,13 +167,54 @@ def parse_masked_suffixes(masked_codes,case_names,values):
         result.append({'code':full,'case':case})
     return result
 
+def barrel_sheet(photo, expected):
+    """Isolate the raised barrel lids above the shorter chest icons."""
+    import cv2
+    import numpy as np
+
+    def spans(line):
+        edges = np.flatnonzero(np.diff(np.r_[0, line, 0]))
+        return list(zip(edges[::2], edges[1::2]))
+
+    if not expected or set(expected) != {4}:
+        return None
+    image = cv2.imdecode(np.frombuffer(photo, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError('Invalid puzzle image')
+    width = 768
+    image = cv2.resize(image, (width, round(image.shape[0]*width/image.shape[1])))
+    orange = cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV),
+                         (3, 90, 90), (34, 255, 255))
+    bands = [(a,b) for a,b in spans((orange > 0).sum(axis=1) > 28)
+             if 44 <= b-a <= 165]
+    rows = []
+    for top, bottom in bands:
+        h = bottom-top
+        # The upper tenth contains barrel lids but no chest tops.
+        strip = orange[top:top+round(h*.11)]
+        line = ((strip > 0).sum(axis=0) >= 3).astype(np.uint8)[None,:]
+        line = cv2.morphologyEx(line, cv2.MORPH_CLOSE, np.ones((1,7),np.uint8))
+        centers = [(a+b)//2 for a,b in spans(line[0]) if .25*h < b-a < .64*h]
+        if len(centers) != 4 or min(np.diff(centers)) < .59*h:
+            continue
+        tiles = []
+        for x in centers:
+            r = round(h*.31)
+            tile = image[top+round(h*.24):top+round(h*.85), max(0,x-r):x+r]
+            tiles.append(cv2.resize(tile, (144,144), interpolation=cv2.INTER_CUBIC))
+        rows.append(np.hstack(tiles))
+    if len(rows) != len(expected):
+        return None
+    return cv2.imencode('.jpg', np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY,96])[1].tobytes()
+
+
 def recognize_masked(path,key,masked_codes,case_names):
     """Read only the missing suffix glyphs for explicitly masked caption codes."""
     import asyncio
     import aiohttp
     from bandwidth import trace
     with open(path,'rb') as image:
-        encoded=base64.b64encode(image.read()).decode()
+        photo=image.read()
     expected=[len(code.rsplit('-',1)[1]) for code in masked_codes]
     if not masked_codes or len(masked_codes)!=len(case_names) or any(n<1 or n>4 for n in expected):
         raise ValueError('Masked code and case counts do not match')
@@ -183,6 +224,16 @@ def recognize_masked(path,key,masked_codes,case_names):
             'Do not repeat the prefix. Never infer illegible symbols; return an empty string for an unreadable suffix. '
             'Return a JSON array of strings only, with exactly '+str(len(masked_codes))+' entries. '
             'Expected suffix lengths: '+', '.join(map(str,expected))+'.\n'+pairs)
+    sheet = barrel_sheet(photo, expected)
+    if sheet:
+        prompt = ('Read the grid of cropped letters, four characters per row. '
+                  'Read left to right, rows from top to bottom. Return only a JSON array '
+                  f'of {len(expected)} uppercase strings. Use an empty string for an unclear row.')
+    else:
+        prompt += (' If a row mixes barrels and treasure chests, read ONLY the letters on '
+                   'the tall round barrels left to right. Ignore all square treasure chests. '
+                   'If the barrel count is wrong return an empty string for that row.')
+    encoded = base64.b64encode(sheet or photo).decode()
     async def call():
         async with aiohttp.ClientSession(trace_configs=[trace()], trust_env=True,timeout=aiohttp.ClientTimeout(total=25)) as session:
             async with session.post('https://api.groq.com/openai/v1/chat/completions',
