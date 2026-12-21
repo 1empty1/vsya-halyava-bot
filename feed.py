@@ -88,6 +88,8 @@ def source(platform, name, url=None):
         return '🔴 YouTube · ' + anchor(name, url)
     if platform == 'VK':
         return '🔵 VK · ' + anchor(name, 'https://vk.com/' + name if re.fullmatch(r'[\w.\-]+',name) else url)
+    if platform == 'KICK':
+        return '🟢 Kick · ' + anchor(name, 'https://kick.com/' + name)
     if platform == 'TWITCH':
         return '🟣 Twitch · ' + anchor(name, 'https://twitch.tv/' + str(name))
     return '✈️ Telegram · ' + anchor(name, url)
@@ -176,7 +178,7 @@ def personal_raffles(message):
             sections.setdefault(site.lower(), []).append({'site':site, 'url':url})
     if set(sections) != {'upgrader','caser'}:
         raise ValueError('Missing combined raffle links')
-    return {key:'\n\n'.join(raffle_posts(items, 'TWITCH' if 'Twitch' in platform else 'TELEGRAM',
+    return {key:'\n\n'.join(raffle_posts(items, 'KICK' if 'Kick' in platform else 'TWITCH' if 'Twitch' in platform else 'TELEGRAM',
                                          name, links.get(start))) for key,items in sections.items()}
 
 

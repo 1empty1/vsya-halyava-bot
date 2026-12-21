@@ -82,8 +82,8 @@ class DogdropGiveawayTests(unittest.IsolatedAsyncioTestCase):
         calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Attribute) and node.func.attr == 'enqueue'
                  and 'dogdrop_giveaways' in ast.unparse(node.func)]
-        self.assertEqual(len(calls), 2)
-        self.assertEqual({node.args[1].value for node in calls}, {'TWITCH', 'TELEGRAM'})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual({node.args[1].value for node in calls}, {'TWITCH', 'TELEGRAM', 'KICK'})
         self.assertTrue(any('link_src' in ast.unparse(node) for node in calls))
 
     def test_dogdrop_category_is_independently_opt_in(self):

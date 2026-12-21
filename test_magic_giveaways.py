@@ -18,11 +18,12 @@ class GiveawayTests(unittest.IsolatedAsyncioTestCase):
   with ThreadPoolExecutor(8) as pool:
    result=list(pool.map(lambda i:q.enqueue('https://magic-drop.win/giveaway/x/123','TWITCH',str(i)),range(8)))
   self.assertEqual(sum(result),1)
- def test_both_scanner_routes_include_hidden_links(self):
+ def test_scanner_routes_include_hidden_links(self):
   import ast
   tree=ast.parse(Path(__file__).with_name('scanner_cloud.py').read_text(encoding='utf-8-sig'))
   calls=[n for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=='enqueue' and 'magic_giveaways' in ast.unparse(n.func)]
-  self.assertEqual(len(calls),2)
+  self.assertEqual(len(calls),3)
+  self.assertEqual({n.args[1].value for n in calls}, {'TWITCH','TELEGRAM','KICK'})
   self.assertTrue(any('link_src' in ast.unparse(n) for n in calls))
  def test_private_channel_giveaway_source(self):
   import ast

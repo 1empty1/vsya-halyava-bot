@@ -1536,6 +1536,19 @@ async def start_scanners(msg_queue, runtime=None):
         name='priority-telegram-history'))
     tasks.append(asyncio.create_task(outbox.run(), name='group-outbox'))
     if runtime is not None and runtime.get('session') is not None:
+        import kick_reader
+
+        def kick_links(text):
+            channel = kick_reader.NAME
+            added = 0
+            if 'magic-drop.win' in text.lower():
+                added += magic_giveaways.enqueue(text, 'KICK', channel)
+            added += dogdrop_giveaways.enqueue(text, 'KICK', channel)
+            return added + outbox.raffles(text, 'KICK', channel, extract_betboom_raffles(text))
+
+        tasks.append(asyncio.create_task(
+            kick_reader.run(runtime['session'], msg_queue.status, kick_links), name='kick-chat'))
+
         async def send_group_notification(message):
             await tg_client.send_message(TG_FORWARD_GROUP, message, parse_mode='html', link_preview=False)
 
