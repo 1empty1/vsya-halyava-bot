@@ -133,6 +133,15 @@ class OCRWorker:
         self.process = await asyncio.create_subprocess_exec(
             sys.executable, str(Path(__file__).resolve()), '--worker',
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
+        try:
+            async with asyncio.timeout(20):
+                line = await self.process.stdout.readline()
+            ready = json.loads(line) if line else {}
+            if not ready.get('worker_ready'):
+                raise RuntimeError('OCR worker did not finish startup')
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self):
         process, self.process = self.process, None
@@ -503,6 +512,8 @@ def main():
         import cloud_ocr
         from PIL import Image, ImageOps
         Image.init()
+
+    print(json.dumps({'worker_ready': True}), flush=True)
 
     for job, line in enumerate(sys.stdin.buffer, 1):
         try:

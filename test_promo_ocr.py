@@ -5,15 +5,25 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from promo_ocr import OCRWorker
 
 
-def fake_worker(*responses):
+def fake_worker(*responses, ready=False):
     process = MagicMock(returncode=None)
     process.stdin.drain = AsyncMock()
-    process.stdout.readline = AsyncMock(side_effect=responses)
+    startup = [b'{"worker_ready":true}\n'] if ready else []
+    process.stdout.readline = AsyncMock(side_effect=[*startup, *responses])
     process.wait = AsyncMock()
     return process
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_waits_for_worker_initialization(self):
+        worker = OCRWorker()
+        process = fake_worker(ready=True)
+        with patch('asyncio.create_subprocess_exec', new=AsyncMock(return_value=process)):
+            await worker.start()
+        process.stdout.readline.assert_awaited_once()
+        self.assertIs(worker.process, process)
+        await worker.close()
+
     def test_cloud_failure_uses_fast_local_fallback(self):
         import os
         from promo_ocr import process_image
@@ -35,10 +45,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deadline.call_args.args, (25,))
 
     async def test_crash_retry_reuse_cloud_only(self):
-        crashed = fake_worker(b'')
+        crashed = fake_worker(b'', ready=True)
         warm = fake_worker(b'{"backend":"groq-crops","peak_rss_mb":216,"rss_mb":85,"codes":[]}',
-                           b'{"backend":"groq-crops","codes":[]}')
-        replacement = fake_worker()
+                           b'{"backend":"groq-crops","codes":[]}', ready=True)
+        replacement = fake_worker(ready=True)
         worker = OCRWorker()
         with patch('asyncio.create_subprocess_exec', side_effect=[crashed, warm, replacement]) as spawn:
             await worker.request('one.jpg')
@@ -56,7 +66,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         worker = OCRWorker()
         process = fake_worker(b'{"backend":"local-fallback","codes":[]}')
         worker.process = process
-        replacement = fake_worker()
+        replacement = fake_worker(ready=True)
         with patch('asyncio.create_subprocess_exec', new=AsyncMock(return_value=replacement)):
             result = await worker.request('fallback.jpg')
         self.assertEqual(result['backend'], 'local-fallback')

@@ -131,7 +131,10 @@ def recognize(path,key,caption_names=(),timings=None):
             async def request(parts):
                 async with session.post('https://api.groq.com/openai/v1/chat/completions',
                     json={'model':'qwen/qwen3.8-27b','messages':[{'role':'user','content':parts}],
-                          'temperature':0,'max_completion_tokens':1800},
+                          # Four codes plus case names fit comfortably in this
+                          # budget. A smaller ceiling limits slow, verbose
+                          # model replies while leaving room for valid JSON.
+                          'temperature':0,'max_completion_tokens':512},
                     headers={'Authorization':'Bearer '+key}) as response:
                     response.raise_for_status()
                     result=await response.json()

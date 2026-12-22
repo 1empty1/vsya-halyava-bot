@@ -22,6 +22,8 @@ class CloudRequestTests(unittest.TestCase):
   self.assertEqual([item['code'] for item in items],['MD-AAAA-BBBB-CCCC','MD-ABCD-EFGH-IJKL'])
   self.assertEqual(session.post.call_count,2)
   self.assertIn('codes_retry',timings)
+  for call in session.post.call_args_list:
+   self.assertLessEqual(call.kwargs['json']['max_completion_tokens'],512)
 
  def test_caption_names_skip_request_only_if_recognized_count_matches(self):
   from cloud_ocr import recognize
