@@ -14,10 +14,27 @@ def fake_worker(*responses):
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_crash_retry_reuse_and_local_recycle(self):
+    def test_cloud_failure_does_not_start_local_ocr(self):
+        import os
+        from promo_ocr import process_image
+        with patch.dict(os.environ, GROQ_API_KEY='test-key'), patch(
+                'cloud_ocr.recognize', side_effect=ValueError('Invalid promo')) as cloud:
+            with self.assertRaisesRegex(ValueError, 'Invalid promo'):
+                process_image('unused.jpg', [], [])
+        cloud.assert_called_once()
+
+    async def test_worker_has_hard_cloud_deadline(self):
+        worker = OCRWorker()
+        process = fake_worker(b'{"backend":"groq-crops","codes":[]}')
+        worker.process = process
+        with patch('promo_ocr.asyncio.timeout', wraps=asyncio.timeout) as deadline:
+            await worker.request('bounded.jpg')
+        self.assertEqual(deadline.call_args.args, (6.8,))
+
+    async def test_crash_retry_reuse_cloud_only(self):
         crashed = fake_worker(b'')
         warm = fake_worker(b'{"backend":"groq-crops","peak_rss_mb":216,"rss_mb":85,"codes":[]}',
-                           b'{"backend":"local","codes":[]}')
+                           b'{"backend":"groq-crops","codes":[]}')
         replacement = fake_worker()
         worker = OCRWorker()
         with patch('asyncio.create_subprocess_exec', side_effect=[crashed, warm, replacement]) as spawn:
@@ -26,11 +43,20 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             crashed.wait.assert_awaited_once()
             await worker.request('two.jpg')
             self.assertEqual(warm.stdin.write.call_count, 2)
-            warm.wait.assert_awaited_once()
-            self.assertIs(worker.process, replacement)
+            warm.wait.assert_not_awaited()
+            self.assertIs(worker.process, warm)
             await worker.close()
-            self.assertEqual(spawn.await_count, 3)
-            replacement.wait.assert_awaited_once()
+            self.assertEqual(spawn.await_count, 2)
+            self.assertIsNone(worker.process)
+
+    async def test_local_backend_is_rejected(self):
+        worker = OCRWorker()
+        process = fake_worker(b'{"backend":"local","codes":[]}')
+        worker.process = process
+        with self.assertRaisesRegex(RuntimeError, 'unexpected backend'):
+            await worker.request('no-local.jpg')
+        process.wait.assert_awaited_once()
+        self.assertIsNone(worker.process)
 
     async def test_cancel_discards_partial_reply(self):
         worker = OCRWorker()

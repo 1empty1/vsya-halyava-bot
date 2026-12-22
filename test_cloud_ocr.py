@@ -7,6 +7,22 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 
 class CloudRequestTests(unittest.TestCase):
+ def test_invalid_cloud_row_gets_one_cloud_retry(self):
+  from cloud_ocr import recognize
+  session_context=MagicMock();session=session_context.__aenter__.return_value
+  contexts=[]
+  for values in [['MD-BAD','MD-ABCD-EFGH-IJKL'],['MD-AAAA-BBBB-CCCC','MD-ABCD-EFGH-IJKL']]:
+   context=MagicMock();response=MagicMock();context.__aenter__.return_value=response
+   response.json=AsyncMock(return_value={'choices':[{'message':{'content':json.dumps(values)}}]})
+   contexts.append(context)
+  session.post=MagicMock(side_effect=contexts)
+  timings={}
+  with patch('cloud_ocr.prepare',return_value=(b'crops',b'original',2)),patch('aiohttp.ClientSession',return_value=session_context):
+   items=recognize('unused.jpg','test-key',['Cache','Админ'],timings)
+  self.assertEqual([item['code'] for item in items],['MD-AAAA-BBBB-CCCC','MD-ABCD-EFGH-IJKL'])
+  self.assertEqual(session.post.call_count,2)
+  self.assertIn('codes_retry',timings)
+
  def test_caption_names_skip_request_only_if_recognized_count_matches(self):
   from cloud_ocr import recognize
   codes = ['MD-ABCD-EFGH-IJKL', 'MD-MNOP-QRST-UVWX']

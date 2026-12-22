@@ -121,7 +121,7 @@ def text_link_labels(message):
 
 
 class OCRWorker:
-    """One request at a time so local fallback never overlaps another model."""
+    """Bounded cloud-only OCR worker. A stalled request must never start local OCR."""
     def __init__(self):
         self.process = None
         self.lock = asyncio.Lock()
@@ -150,7 +150,7 @@ class OCRWorker:
             for attempt in range(2):
                 await self.start()
                 try:
-                    async with asyncio.timeout(90):
+                    async with asyncio.timeout(6.8):
                         self.process.stdin.write(payload)
                         await self.process.stdin.drain()
                         line = await self.process.stdout.readline()
@@ -170,7 +170,10 @@ class OCRWorker:
                 if result.get('error'):
                     await self.close()
                     raise RuntimeError('OCR failed: ' + result['error'])
-                if result['backend'] == 'local' or result.get('rss_mb', 0) > 180:
+                if result.get('backend') not in ('groq-crops', 'groq-masked-suffix'):
+                    await self.close()
+                    raise RuntimeError('Cloud-only OCR returned an unexpected backend')
+                if result.get('rss_mb', 0) > 180:
                     await self.close()
                     try:
                         await self.start()
@@ -437,35 +440,19 @@ def make_engine():
 
 
 def process_image(path, masked_codes, case_names):
-    fallback_reason = ''
     timings = {}
-    if os.getenv('GROQ_API_KEY'):
-        try:
-            if masked_codes:
-                from cloud_ocr import recognize_masked
-                codes=recognize_masked(path,os.environ['GROQ_API_KEY'],masked_codes,case_names)
-                return {'codes':codes,'backend':'groq-masked-suffix'}
-            from cloud_ocr import recognize
-            codes=recognize(path,os.environ['GROQ_API_KEY'],case_names,timings)
-            return {'codes':codes,'backend':'groq-crops','timings':timings}
-        except Exception as exc:
-            fallback_reason=type(exc).__name__+':'+(str(exc) if type(exc) is ValueError else str(getattr(exc,'status','')))
-            print('Cloud OCR fallback: '+fallback_reason,file=sys.stderr)
-    # Only the child imports the OCR models and image libraries.
-    started = time.monotonic()
-    from PIL import Image
-    import numpy as np
-    from rapidocr_onnxruntime import RapidOCR
-    Image.MAX_IMAGE_PIXELS=20_000_000
-    with Image.open(path) as picture:
-        picture=picture.convert('RGB')
-        picture.thumbnail((1600,1600))
-        pixels=np.array(picture)[:,:,::-1].copy()
-    engine=make_engine()
-    codes = recognize_image(engine,pixels)
-    timings['local'] = round(time.monotonic() - started, 3)
-    result={'codes':codes,'backend':'local','fallback_reason':fallback_reason,'timings':timings}
-    return result
+    if not os.getenv('GROQ_API_KEY'):
+        raise RuntimeError('Cloud OCR is not configured')
+    if masked_codes:
+        from cloud_ocr import recognize_masked
+        async def masked_request():
+            return await asyncio.wait_for(asyncio.to_thread(
+                recognize_masked, path, os.environ['GROQ_API_KEY'], masked_codes, case_names), timeout=6.5)
+        codes = asyncio.run(masked_request())
+        return {'codes': codes, 'backend': 'groq-masked-suffix'}
+    from cloud_ocr import recognize
+    codes = recognize(path, os.environ['GROQ_API_KEY'], case_names, timings)
+    return {'codes': codes, 'backend': 'groq-crops', 'timings': timings}
 
 
 def main():
