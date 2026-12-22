@@ -159,15 +159,28 @@ class RowCheckpoint:
 class PostgresRows:
     def init_rows(self):
         with self.connection() as conn, conn.cursor() as cur:
+            definitions = {
+                'halyava_revisions': "CREATE TABLE IF NOT EXISTS halyava_revisions("
+                    "name text PRIMARY KEY, revision text NOT NULL, row_count bigint NOT NULL)",
+                'halyava_rows': "CREATE TABLE IF NOT EXISTS halyava_rows("
+                    "name text NOT NULL, row_key text NOT NULL, payload bytea NOT NULL, "
+                    "PRIMARY KEY(name,row_key))",
+            }
             cur.execute("""
-                CREATE TABLE IF NOT EXISTS halyava_revisions(
-                    name text PRIMARY KEY, revision text NOT NULL, row_count bigint NOT NULL);
-                CREATE TABLE IF NOT EXISTS halyava_rows(
-                    name text NOT NULL, row_key text NOT NULL, payload bytea NOT NULL,
-                    PRIMARY KEY(name,row_key));
-                ALTER TABLE halyava_rows ENABLE ROW LEVEL SECURITY;
-                ALTER TABLE halyava_revisions ENABLE ROW LEVEL SECURITY;
+                SELECT c.relname, c.relrowsecurity
+                FROM pg_class AS c
+                WHERE c.oid IN (to_regclass('halyava_revisions'), to_regclass('halyava_rows'))
             """)
+            ready = {name: bool(rls) for name, rls in cur.fetchall()}
+            for name, statement in definitions.items():
+                if name not in ready:
+                    cur.execute(statement)
+                    ready[name] = False
+            # ALTER TABLE takes a strong lock. Avoid it on every service restart
+            # when both existing tables already have RLS enabled.
+            for name in definitions:
+                if not ready[name]:
+                    cur.execute(f'ALTER TABLE {name} ENABLE ROW LEVEL SECURITY')
 
     def read_rows(self, name):
         with self.connection() as conn, conn.cursor() as cur:

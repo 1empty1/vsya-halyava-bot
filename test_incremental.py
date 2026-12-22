@@ -3,7 +3,8 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from contextlib import contextmanager
+from unittest.mock import MagicMock, patch
 
 from cryptography.fernet import Fernet
 from bot import Store
@@ -64,6 +65,33 @@ class Changes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(copy.execute("SELECT b FROM samples WHERE id IN (8,9) ORDER BY id").fetchall(), [(b'\x00z',), (None,)])
             self.assertEqual(copy.execute('INSERT INTO samples DEFAULT VALUES').lastrowid,101)
             self.assertEqual(copy.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+
+
+class PostgresStartupTests(unittest.TestCase):
+    def run_init_rows(self, existing):
+        from incremental import PostgresRows
+        cursor = MagicMock()
+        cursor.fetchall.return_value = existing
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+
+        class Database(PostgresRows):
+            @contextmanager
+            def connection(self):
+                yield connection
+
+        Database().init_rows()
+        return [call.args[0] for call in cursor.execute.call_args_list]
+
+    def test_initialized_rls_tables_skip_ddl_on_startup(self):
+        statements = self.run_init_rows([('halyava_revisions', True), ('halyava_rows', True)])
+        self.assertEqual(len(statements), 1)
+        self.assertIn('pg_class', statements[0])
+
+    def test_missing_or_unprotected_table_gets_created_or_altered(self):
+        statements = self.run_init_rows([('halyava_rows', False)])
+        self.assertTrue(any('CREATE TABLE IF NOT EXISTS halyava_revisions' in s for s in statements))
+        self.assertEqual(sum(s.startswith('ALTER TABLE ') for s in statements), 2)
 
 
 class LookupTests(unittest.IsolatedAsyncioTestCase):
