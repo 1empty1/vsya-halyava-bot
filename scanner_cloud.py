@@ -3,6 +3,7 @@ from telethon.sessions import StringSession
 from types import SimpleNamespace
 notification = SimpleNamespace(notify=lambda **kwargs: None)
 import asyncio
+import json
 import feed
 import raffle_delivery
 import hashlib
@@ -204,6 +205,7 @@ def is_jabka_source(chat_username, chat_id):
     key = _chat_key(chat_id)
     return key in (_chat_key(JABKA_CHANNEL_ID), _chat_key(JABKA_CHAT_ID))
 SEEN_PROMOS = set()
+SEEN_OCR_POSTS = set()
 LAST_VK_POSTS = {}
 
 def load_seen_promos_from_db():
@@ -217,6 +219,27 @@ def load_seen_promos_from_db():
     except:
         pass
 
+def load_seen_ocr_posts_from_db():
+    global SEEN_OCR_POSTS
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute('SELECT channel,message_id,photo_ids FROM ocr_posts').fetchall()
+        conn.close()
+        SEEN_OCR_POSTS = {(channel, message_id, tuple(json.loads(photo_ids)))
+                          for channel, message_id, photo_ids in rows}
+    except sqlite3.OperationalError:
+        SEEN_OCR_POSTS = set()
+
+def save_ocr_post(key):
+    channel, message_id, photo_ids = key
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute('INSERT OR IGNORE INTO ocr_posts(channel,message_id,photo_ids) VALUES(?,?,?)',
+                     (channel, int(message_id), json.dumps(list(photo_ids), separators=(',', ':'))))
+        conn.commit()
+    finally:
+        conn.close()
+
 import scanner_stats
 
 def init_db():
@@ -226,6 +249,7 @@ def init_db():
     c.execute('CREATE TABLE IF NOT EXISTS channels\n                 (id INTEGER PRIMARY KEY, name TEXT, platform TEXT)')
     c.execute("CREATE TABLE IF NOT EXISTS raffles\n                 (id INTEGER PRIMARY KEY,\n                  channel TEXT,\n                  site TEXT,\n                  raffle_url TEXT,\n                  raffle_id TEXT,\n                  first_seen TEXT,\n                  last_seen TEXT,\n                  message_count INTEGER DEFAULT 1,\n                  status TEXT DEFAULT 'active')")
     c.execute('CREATE TABLE IF NOT EXISTS telegram_channels\n                 (id INTEGER PRIMARY KEY,\n                  channel_username TEXT UNIQUE,\n                  streamer_name TEXT,\n                  site TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS ocr_posts\n                 (channel TEXT NOT NULL, message_id INTEGER NOT NULL, photo_ids TEXT NOT NULL,\n                  PRIMARY KEY(channel,message_id,photo_ids))')
     c.execute("CREATE INDEX IF NOT EXISTS betboom_wheel_history ON raffles(raffle_id COLLATE NOCASE, id DESC) WHERE site='betboom'")
     raffle_delivery.init(conn)
     scanner_stats.start(conn)
@@ -1214,7 +1238,8 @@ async def start_scanners(msg_queue, runtime=None):
     chat_resolver = ChatResolver()
     from promo_ocr import PhotoPromos
     photo_promos = PhotoPromos(tg_client, TG_FORWARD_GROUP, SEEN_PROMOS, save_promo, msg_queue.status,
-                               worker=runtime.get('ocr_worker') if runtime is not None else None)
+                               worker=runtime.get('ocr_worker') if runtime is not None else None,
+                               seen_posts=SEEN_OCR_POSTS, save_post=save_ocr_post)
     from magic_giveaways import GiveawayQueue
     magic_giveaways = GiveawayQueue(DB_PATH)
     twitch_bot.magic_giveaways = magic_giveaways

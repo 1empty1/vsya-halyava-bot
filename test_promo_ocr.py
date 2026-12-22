@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-from promo_ocr import OCRWorker
+from promo_ocr import OCRWorker, photo_post_key
 
 
 def fake_worker(*responses, ready=False):
@@ -15,6 +15,20 @@ def fake_worker(*responses, ready=False):
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    def test_cloud_no_candidate_rows_do_not_start_slow_local_fallback(self):
+        import os
+        from promo_ocr import process_image
+        def recognize(*args):
+            args[-1]['full_image'] = 0.4
+            return []
+        with patch.dict(os.environ, GROQ_API_KEY='test-key'), patch(
+                'cloud_ocr.recognize', side_effect=recognize), patch(
+                'promo_ocr.local_fallback') as local:
+            result = process_image('unused.jpg', [], [])
+        self.assertEqual(result['codes'], [])
+        self.assertEqual(result['backend'], 'groq-full-image')
+        local.assert_not_called()
+
     async def test_start_waits_for_worker_initialization(self):
         worker = OCRWorker()
         process = fake_worker(ready=True)
@@ -115,6 +129,7 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual([x['code'] for x in extract_codes(rows)],['MD-BUYS-DRQ8-JCEI','MD-WM22-I3SU-IZDY','MD-LOX8-T1TH-XRQ1','MD-J89O-0K0H-1I1M'])
  def test_normalize_spacing_only(self):
   self.assertEqual(extract_codes([([], 'MD – ABCD - EFGH - IJKL', .99)])[0]['code'],'MD-ABCD-EFGH-IJKL')
+  self.assertEqual(extract_codes([([], 'МD-ABCD-ЕFGН-ІJKL', .99)])[0]['code'],'MD-ABCD-EFGH-IJKL')
  def test_rich_photos(self):
   p=SimpleNamespace(id=7)
   m=SimpleNamespace(photo=None,rich_message=SimpleNamespace(photos=[p]))
@@ -125,6 +140,36 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
   self.assertTrue(service.enqueue(m,100,'bandurka34','Source',{'https://magic-drop.win/case/a':'A'}))
   self.assertFalse(service.enqueue(m,100,'bandurka34','Source'))
   self.assertEqual(service.queue.qsize(),1)
+
+ async def test_persisted_photo_post_is_not_scanned_again_after_restart(self):
+  message=SimpleNamespace(id=1,photo=SimpleNamespace(id=7),rich_message=None,raw_text='caption')
+  key=photo_post_key(message,'magicproverka')
+  service=PhotoPromos(None,0,set(),lambda *x:None,{},seen_posts={key})
+  self.assertFalse(service.enqueue(message,100,'magicproverka','Source',recovery=True))
+  self.assertEqual(service.queue.qsize(),0)
+
+ def test_photo_post_key_changes_when_caption_is_edited(self):
+  photo=SimpleNamespace(id=9)
+  first=SimpleNamespace(id=2,photo=photo,rich_message=None,raw_text='promo soon')
+  edited=SimpleNamespace(id=2,photo=photo,rich_message=None,raw_text='promo code MD-AAAA-BBBB-****')
+  self.assertNotEqual(photo_post_key(first,'bandurka34'),photo_post_key(edited,'bandurka34'))
+
+ async def test_successful_empty_scan_is_persisted(self):
+  seen_posts=set();saved=[]
+  service=PhotoPromos(None,0,set(),lambda *x:None,{},seen_posts=seen_posts,save_post=saved.append)
+  service.read_post=AsyncMock(return_value=[])
+  service.publish=AsyncMock()
+  message=SimpleNamespace(id=4,photo=SimpleNamespace(id=14),rich_message=None)
+  self.assertTrue(service.enqueue(message,100,'magicproverka','Source',recovery=True))
+  task=asyncio.create_task(service.process_queue())
+  try:
+   await asyncio.wait_for(service.queue.join(),2)
+   key=photo_post_key(message,'magicproverka')
+   self.assertEqual(saved,[key])
+   self.assertIn(key,seen_posts)
+  finally:
+   task.cancel()
+   with self.assertRaises(asyncio.CancelledError):await task
  async def test_failed_send_does_not_mark_seen(self):
   seen=set();client=SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError('network')))
   service=PhotoPromos(client,100,seen,lambda *x:None,{})

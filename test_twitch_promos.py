@@ -66,6 +66,13 @@ class TwitchPromoTests(unittest.IsolatedAsyncioTestCase):
         finally:
             db.close()
 
+    def test_ocr_post_scan_state_survives_scanner_restart(self):
+        key=('bandurka34',10639,(7,8))
+        self.module.save_ocr_post(key)
+        self.module.SEEN_OCR_POSTS=set()
+        self.module.load_seen_ocr_posts_from_db()
+        self.assertEqual(self.module.SEEN_OCR_POSTS,{key})
+
     def scanner_logs(self):
         messages = []
         while not self.scanner.msg_queue.empty():

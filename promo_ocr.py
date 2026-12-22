@@ -1,6 +1,7 @@
 """Bounded photo OCR queue; reuse cloud imports and recycle after local inference."""
 import html
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -15,6 +16,8 @@ from pathlib import Path
 log = logging.getLogger('promo-ocr')
 OCR_CHANNELS = frozenset({'bandurka34', 'magicproverka', 'team1uke', 'plusvibeee'})
 CODE = re.compile(r'(?<![A-Z0-9])MD-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}(?![A-Z0-9])')
+_ASCII_LOOKALIKE = str.maketrans({'А':'A','В':'B','С':'C','Е':'E','Н':'H','К':'K','М':'M',
+                                 'О':'O','Р':'P','Т':'T','Х':'X','У':'Y','І':'I'})
 MASKED_CODE = re.compile(r'(?<![A-Z0-9])MD-[A-Z0-9]{4}-[A-Z0-9]{4}-(\*{1,4})(?![A-Z0-9])',re.I)
 
 def extract_codes(rows):
@@ -22,7 +25,7 @@ def extract_codes(rows):
     for _, text, confidence in rows or []:
         if float(confidence) < .85:
             continue
-        text = str(text).upper().translate(str.maketrans({'–':'-', '—':'-', '−':'-'}))
+        text = str(text).upper().translate(_ASCII_LOOKALIKE).translate(str.maketrans({'–':'-', '—':'-', '−':'-'}))
         text = re.sub(r'\s*-\s*', '-', text)
         for match in CODE.finditer(text):
             code = match.group()
@@ -36,6 +39,13 @@ def photos_for_message(message):
         if not any(getattr(x,'id',None)==getattr(p,'id',None) for x in photos):
             photos.append(p)
     return photos
+
+
+def photo_post_key(message, username):
+    caption=getattr(message,'raw_text','') or getattr(message,'message','') or ''
+    photo_ids=tuple(getattr(p,'id',None) for p in photos_for_message(message))
+    digest=hashlib.blake2s(caption.encode('utf-8','replace'),digest_size=6).hexdigest()
+    return (username.lower(),message.id,photo_ids+('caption:'+digest,))
 
 def caption_cases(text, count=None):
     matches=re.findall(r'^\s*(\d+)[).]\s*Кейс\s+(.+?)(?=\s*\(|$)', text or '', re.M | re.I)
@@ -181,7 +191,7 @@ class OCRWorker:
                 if result.get('error'):
                     await self.close()
                     raise RuntimeError('OCR failed: ' + result['error'])
-                if result.get('backend') not in ('groq-crops', 'groq-masked-suffix', 'local-fallback'):
+                if result.get('backend') not in ('groq-crops', 'groq-full-image', 'groq-masked-suffix', 'local-fallback'):
                     await self.close()
                     raise RuntimeError('OCR returned an unexpected backend')
                 if result.get('backend') == 'local-fallback' or result.get('rss_mb', 0) > 180:
@@ -194,9 +204,12 @@ class OCRWorker:
 
 
 class PhotoPromos:
-    def __init__(self, client, destination, seen, save_promo, status, worker=None):
+    def __init__(self, client, destination, seen, save_promo, status, worker=None,
+                 seen_posts=None, save_post=None):
         self.worker = worker or OCRWorker()
         self.client,self.destination,self.seen,self.save_promo,self.status=client,destination,seen,save_promo,status
+        self.seen_posts = seen_posts if seen_posts is not None else set()
+        self.save_post = save_post or (lambda key: None)
         # At most 4 x 10 historical posts plus room for live arrivals.
         self.queue = asyncio.PriorityQueue(maxsize=64)
         self.sequence = 0
@@ -209,8 +222,8 @@ class PhotoPromos:
             return False
         photos=photos_for_message(message)
         if not photos:return False
-        key=(username.lower(),message.id,tuple(getattr(p,'id',None) for p in photos))
-        if key in self.accepted:return False
+        key=photo_post_key(message,username)
+        if key in self.accepted or key in self.seen_posts:return False
         if case_labels is None:case_labels=text_link_labels(message)
         caption = getattr(message,'raw_text','') or getattr(message,'message','') or ''
         priority = 2 if recovery else (0 if MASKED_CODE.search(caption) else 1)
@@ -371,6 +384,8 @@ class PhotoPromos:
                     except Exception:
                         if attempt==2:raise
                         await asyncio.sleep(5)
+                self.save_post(key)
+                self.seen_posts.add(key)
                 finished = time.monotonic()
                 if priority != 2 or not self.status.get('ocr_live_seen'):
                     self.status.update(ocr_last_processed_at=int(time.time()),
@@ -484,7 +499,8 @@ def process_image(path, masked_codes, case_names):
             return {'codes': codes, 'backend': 'groq-masked-suffix'}
         from cloud_ocr import recognize
         codes = recognize(path, os.environ['GROQ_API_KEY'], case_names, timings)
-        return {'codes': codes, 'backend': 'groq-crops', 'timings': timings}
+        backend = 'groq-full-image' if 'full_image' in timings else 'groq-crops'
+        return {'codes': codes, 'backend': backend, 'timings': timings}
     except Exception as cloud_error:
         started = time.monotonic()
         try:

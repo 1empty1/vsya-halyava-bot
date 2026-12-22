@@ -7,6 +7,38 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 
 class CloudRequestTests(unittest.TestCase):
+ def test_no_candidate_rows_use_one_whole_image_cloud_scan(self):
+  from cloud_ocr import recognize
+  session_context=MagicMock();session=session_context.__aenter__.return_value
+  context=MagicMock();response=MagicMock();context.__aenter__.return_value=response
+  response.json=AsyncMock(return_value={'choices':[{'message':{'content':'[]'}}]})
+  session.post=MagicMock(return_value=context)
+  timings={}
+  with patch('cloud_ocr.prepare',return_value=(b'',b'whole-image',0)),patch('aiohttp.ClientSession',return_value=session_context):
+   items=recognize('unused.jpg','test-key',[],timings)
+  self.assertEqual(items,[])
+  self.assertEqual(session.post.call_count,1)
+  self.assertIn('full_image',timings)
+  content=session.post.call_args.kwargs['json']['messages'][0]['content']
+  self.assertEqual(content[1]['image_url']['url'],'data:image/jpeg;base64,d2hvbGUtaW1hZ2U=')
+
+ def test_empty_crop_scan_falls_back_to_full_image_for_codes(self):
+  from cloud_ocr import recognize
+  session_context=MagicMock();session=session_context.__aenter__.return_value
+  contexts=[]
+  for values in [['',''],['MD-AAAA-BBBB-CCCC','MD-ABCD-EFGH-IJKL']]:
+   context=MagicMock();response=MagicMock();context.__aenter__.return_value=response
+   response.json=AsyncMock(return_value={'choices':[{'message':{'content':json.dumps(values)}}]})
+   contexts.append(context)
+  session.post=MagicMock(side_effect=contexts)
+  timings={}
+  with patch('cloud_ocr.prepare',return_value=(b'crops',b'original',2)),patch('aiohttp.ClientSession',return_value=session_context):
+   items=recognize('unused.jpg','test-key',['Cache','Admin'],timings)
+  self.assertEqual([item['code'] for item in items],['MD-AAAA-BBBB-CCCC','MD-ABCD-EFGH-IJKL'])
+  self.assertEqual([item['case'] for item in items],['Cache','Admin'])
+  self.assertEqual(session.post.call_count,2)
+  self.assertIn('full_image',timings)
+
  def test_invalid_cloud_row_gets_one_cloud_retry(self):
   from cloud_ocr import recognize
   session_context=MagicMock();session=session_context.__aenter__.return_value
@@ -72,10 +104,19 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
  def test_non_promo_crop_rows_are_explicitly_empty(self):
   from cloud_ocr import promo_rows
   self.assertEqual(promo_rows(['MD-ABCD-EFGH-IJKL','',''],3),['MD-ABCD-EFGH-IJKL'])
+  self.assertEqual(promo_rows(['',''],2),[])
   self.assertEqual(promo_rows(['БЕСПЛАТНЫЙ КЕЙС','MD-ABCD-EFGH-IJKL'],2),['MD-ABCD-EFGH-IJKL'])
   self.assertEqual(promo_rows(['MD - ABCD - EFGH - IJKL'],1),['MD-ABCD-EFGH-IJKL'])
-  for rows,count in [(['MD-INVALID',''],2),([''],1),(['MD-ABCD-EFGH-IJKL'],2)]:
+  for rows,count in [(['MD-INVALID',''],2),(['MD-ABCD-EFGH-IJKL'],2)]:
    with self.assertRaises(ValueError):promo_rows(rows,count)
+
+ def test_full_image_parser_accepts_only_complete_unique_codes(self):
+  from cloud_ocr import full_image_rows
+  self.assertEqual(full_image_rows(['MD-ABCD-EFGH-IJKL','md - aaaa - bbbb - cccc','']),
+                   ['MD-ABCD-EFGH-IJKL','MD-AAAA-BBBB-CCCC'])
+  self.assertEqual(full_image_rows([]),[])
+  self.assertEqual(full_image_rows(['МD-ABCD-ЕFGН-ІJKL']),['MD-ABCD-EFGH-IJKL'])
+  with self.assertRaises(ValueError):full_image_rows(['MD-INVALID'])
  def test_reject_partial_and_malformed(self):
   for text in ['{"items":[]}', '{"items":[{"code":"MD-INVALID"}]}']:
    with self.assertRaises(ValueError):parse(text,1)

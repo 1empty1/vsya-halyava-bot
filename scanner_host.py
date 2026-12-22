@@ -57,6 +57,7 @@ async def start(app):
     import scanner_cloud as scanner
     scanner.init_db()
     scanner.load_seen_promos_from_db()
+    scanner.load_seen_ocr_posts_from_db()
     store = Store(path)
     from admin import migrate_channel_duplicates
     removed = migrate_channel_duplicates(store.db)
