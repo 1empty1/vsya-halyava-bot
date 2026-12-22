@@ -503,11 +503,6 @@ def main():
         import cloud_ocr
         from PIL import Image, ImageOps
         Image.init()
-        try:
-            global _LOCAL_ENGINE
-            _LOCAL_ENGINE = make_engine()
-        except Exception as exc:
-            print('OCR fallback preload failed: ' + type(exc).__name__, file=sys.stderr, flush=True)
 
     for job, line in enumerate(sys.stdin.buffer, 1):
         try:
