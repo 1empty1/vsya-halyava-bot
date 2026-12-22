@@ -376,7 +376,10 @@ class PhotoPromos:
             except Exception as exc:
                 self.accepted.pop(key,None)
                 self.status['ocr_last_error']=type(exc).__name__
-                log.warning('Photo OCR failed chat=%s post=%s reason=%s',chat_id,key[1],type(exc).__name__)
+                detail = str(exc).replace('\\n', ' ')[:120]
+                self.status['ocr_last_error_detail']=detail
+                log.warning('Photo OCR failed chat=%s post=%s reason=%s detail=%s',
+                            chat_id,key[1],type(exc).__name__,detail)
             finally:
                 self.queue.task_done()
                 self.status['ocr_pending']=self.queue.qsize()
