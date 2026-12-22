@@ -150,7 +150,9 @@ class OCRWorker:
             for attempt in range(2):
                 await self.start()
                 try:
-                    async with asyncio.timeout(6.8):
+                    # The cloud path is independently capped at 4.8s. Leave room
+                    # for the local recovery path when the provider rejects a row.
+                    async with asyncio.timeout(25):
                         self.process.stdin.write(payload)
                         await self.process.stdin.drain()
                         line = await self.process.stdout.readline()
@@ -170,10 +172,10 @@ class OCRWorker:
                 if result.get('error'):
                     await self.close()
                     raise RuntimeError('OCR failed: ' + result['error'])
-                if result.get('backend') not in ('groq-crops', 'groq-masked-suffix'):
+                if result.get('backend') not in ('groq-crops', 'groq-masked-suffix', 'local-fallback'):
                     await self.close()
-                    raise RuntimeError('Cloud-only OCR returned an unexpected backend')
-                if result.get('rss_mb', 0) > 180:
+                    raise RuntimeError('OCR returned an unexpected backend')
+                if result.get('backend') == 'local-fallback' or result.get('rss_mb', 0) > 180:
                     await self.close()
                     try:
                         await self.start()
@@ -442,20 +444,49 @@ def make_engine():
     return engine
 
 
+_LOCAL_ENGINE = None
+
+
+def local_fallback(path):
+    global _LOCAL_ENGINE
+    from PIL import Image
+    import numpy as np
+    Image.MAX_IMAGE_PIXELS = 20_000_000
+    if _LOCAL_ENGINE is None:
+        _LOCAL_ENGINE = make_engine()
+    with Image.open(path) as picture:
+        picture = picture.convert('RGB')
+        picture.thumbnail((1600, 1600))
+        pixels = np.array(picture)[:, :, ::-1].copy()
+    return recognize_image(_LOCAL_ENGINE, pixels)
+
+
 def process_image(path, masked_codes, case_names):
     timings = {}
     if not os.getenv('GROQ_API_KEY'):
         raise RuntimeError('Cloud OCR is not configured')
-    if masked_codes:
-        from cloud_ocr import recognize_masked
-        async def masked_request():
-            return await asyncio.wait_for(asyncio.to_thread(
-                recognize_masked, path, os.environ['GROQ_API_KEY'], masked_codes, case_names), timeout=6.5)
-        codes = asyncio.run(masked_request())
-        return {'codes': codes, 'backend': 'groq-masked-suffix'}
-    from cloud_ocr import recognize
-    codes = recognize(path, os.environ['GROQ_API_KEY'], case_names, timings)
-    return {'codes': codes, 'backend': 'groq-crops', 'timings': timings}
+    try:
+        if masked_codes:
+            from cloud_ocr import recognize_masked
+            async def masked_request():
+                return await asyncio.wait_for(asyncio.to_thread(
+                    recognize_masked, path, os.environ['GROQ_API_KEY'], masked_codes, case_names), timeout=6.5)
+            codes = asyncio.run(masked_request())
+            return {'codes': codes, 'backend': 'groq-masked-suffix'}
+        from cloud_ocr import recognize
+        codes = recognize(path, os.environ['GROQ_API_KEY'], case_names, timings)
+        return {'codes': codes, 'backend': 'groq-crops', 'timings': timings}
+    except Exception as cloud_error:
+        started = time.monotonic()
+        try:
+            codes = local_fallback(path)
+            timings['local_fallback'] = round(time.monotonic() - started, 3)
+            return {'codes': codes, 'backend': 'local-fallback',
+                    'fallback_reason': type(cloud_error).__name__ + ':' + str(cloud_error)[:80],
+                    'timings': timings}
+        except Exception as local_error:
+            raise RuntimeError('Cloud and local OCR failed: ' + type(cloud_error).__name__ + '/' +
+                               type(local_error).__name__) from local_error
 
 
 def main():
@@ -472,6 +503,11 @@ def main():
         import cloud_ocr
         from PIL import Image, ImageOps
         Image.init()
+        try:
+            global _LOCAL_ENGINE
+            _LOCAL_ENGINE = make_engine()
+        except Exception as exc:
+            print('OCR fallback preload failed: ' + type(exc).__name__, file=sys.stderr, flush=True)
 
     for job, line in enumerate(sys.stdin.buffer, 1):
         try:
@@ -491,7 +527,7 @@ def main():
         from bandwidth import traffic
         result['ocr_sent'] = traffic.by_source.pop('OCR', 0)
         print(json.dumps(result), flush=True)
-        if result.get('backend') == 'local' or 'error' in result:
+        if result.get('backend') == 'local-fallback' or 'error' in result:
             return
 
 

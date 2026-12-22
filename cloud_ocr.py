@@ -96,9 +96,15 @@ def promo_rows(rows, count):
     for code in rows:
         if code == '':
             continue
-        if not isinstance(code, str) or not PATTERN.fullmatch(code):
+        if not isinstance(code, str):
+            raise ValueError('Invalid promo row')
+        normalized = re.sub(r'\s*[-–—−]\s*', '-', code.upper())
+        normalized = re.sub(r'\s+', '', normalized)
+        found = PATTERN.findall(normalized)
+        if len(found) == 1:
+            codes.append(found[0])
+        elif 'MD-' in normalized:
             raise ValueError('Invalid promo')
-        codes.append(code)
     if not codes:
         raise ValueError('No promo codes found')
     return codes
@@ -159,7 +165,7 @@ def recognize(path,key,caption_names=(),timings=None):
                 cases=cases[:code_count]
             if not isinstance(cases,list) or len(cases)!=code_count:cases=['']*code_count
             return parse(json.dumps({'items':[{'code':code,'case':case} for code,case in zip(codes,cases)]}),code_count)
-    return asyncio.run(call())
+    return asyncio.run(asyncio.wait_for(call(), timeout=4.8))
 
 def parse_masked_suffixes(masked_codes,case_names,values):
     expected=[len(code.rsplit('-',1)[1]) for code in masked_codes]
