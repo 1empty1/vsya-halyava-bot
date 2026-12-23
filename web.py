@@ -219,6 +219,10 @@ async def health(request):
     return web.json_response({'status': 'ok' if healthy else 'retrying'}, status=200 if healthy else 503)
 
 async def cleanup(app):
+    cleanup_task = app.get('subscription_cleanup_task')
+    if cleanup_task:
+        cleanup_task.cancel()
+        await asyncio.gather(cleanup_task, return_exceptions=True)
     if 'traffic_worker' in app:
         app['traffic_worker'].cancel()
         await asyncio.gather(app['traffic_worker'], return_exceptions=True)
@@ -274,6 +278,99 @@ def make_app():
             ).fetchone()[0]
         return web.json_response(payload, headers={'Cache-Control':'no-store'})
     app.router.add_get('/admin/channels-audit', channels_audit)
+
+    def _telegram_name_key(value):
+        value = str(value or '').strip().lower().rstrip('/')
+        for prefix in ('https://t.me/', 'http://t.me/', 't.me/'):
+            if value.startswith(prefix):
+                value = value[len(prefix):]
+                break
+        return value.lstrip('@')
+
+    async def subscription_cleanup(request):
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', ''),
+                                   os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        if request.method == 'GET':
+            return web.json_response(request.app.get('subscription_cleanup_status', {'state': 'idle'}),
+                                     headers={'Cache-Control': 'no-store'})
+        try:
+            body = await request.json()
+        except (ValueError, json.JSONDecodeError):
+            body = {}
+        destructive = body.get('confirm') == 'leave-untracked'
+        dry_run = not destructive
+        task = request.app.get('subscription_cleanup_task')
+        if task and not task.done():
+            raise web.HTTPConflict(text='Subscription cleanup is already running')
+
+        async def run():
+            status = {'state': 'running', 'dry_run': dry_run, 'scanned': 0,
+                      'candidates': 0, 'left': 0, 'failed': []}
+            request.app['subscription_cleanup_status'] = status
+            try:
+                scanner = request.app.get('scanner_store')
+                client = request.app.get('scanner_telegram_client')
+                if scanner is None or client is None or not client.is_connected():
+                    raise RuntimeError('Telegram scanner is not ready')
+                from telethon.tl.functions.channels import LeaveChannelRequest
+                from telethon.tl.types import Channel
+
+                keep = {_telegram_name_key(row[0]) for row in scanner.db.execute(
+                    "SELECT name FROM channels WHERE platform='TELEGRAM'")}
+                forward_group = os.environ.get('TG_FORWARD_GROUP', '')
+                if forward_group:
+                    keep.update({forward_group, forward_group.removeprefix('-100'),
+                                 forward_group.removeprefix('-')})
+                candidates = []
+                async for dialog in client.iter_dialogs():
+                    entity = dialog.entity
+                    if not isinstance(entity, Channel):
+                        continue
+                    status['scanned'] += 1
+                    keys = {_telegram_name_key(getattr(entity, 'username', None)),
+                            str(getattr(entity, 'id', '')),
+                            f"-100{getattr(entity, 'id', '')}"}
+                    if keys.isdisjoint(keep):
+                        candidates.append(entity)
+                status['candidates'] = len(candidates)
+                if dry_run:
+                    status.update(state='done', candidate_usernames=[e.username for e in candidates
+                                                                       if getattr(e, 'username', None)])
+                    return
+                for entity in candidates:
+                    try:
+                        await client(LeaveChannelRequest(entity))
+                        status['left'] += 1
+                        await asyncio.sleep(0.35)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        seconds = getattr(exc, 'seconds', 0)
+                        if seconds:
+                            await asyncio.sleep(min(seconds, 900))
+                            try:
+                                await client(LeaveChannelRequest(entity))
+                                status['left'] += 1
+                                continue
+                            except Exception as retry_exc:
+                                exc = retry_exc
+                        status['failed'].append({'id': getattr(entity, 'id', None),
+                                                 'username': getattr(entity, 'username', None),
+                                                 'error': type(exc).__name__})
+                status['state'] = 'done'
+            except asyncio.CancelledError:
+                status['state'] = 'cancelled'
+                raise
+            except Exception as exc:
+                status.update(state='failed', error=type(exc).__name__)
+                log.warning('Subscription cleanup failed: %s', type(exc).__name__)
+
+        request.app['subscription_cleanup_task'] = asyncio.create_task(run(), name='subscription-cleanup')
+        return web.json_response({'state': 'running', 'dry_run': dry_run}, status=202)
+
+    app.router.add_post('/admin/telegram-subscriptions-cleanup', subscription_cleanup)
+    app.router.add_get('/admin/telegram-subscriptions-cleanup', subscription_cleanup)
     async def telegram_backfill(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', ''),
                                    os.environ['WEBHOOK_SECRET']):
