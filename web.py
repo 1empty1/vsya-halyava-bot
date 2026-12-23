@@ -406,6 +406,7 @@ def make_app():
             import re
             from telethon.errors import FloodWaitError
             from telethon.tl.functions.channels import JoinChannelRequest
+            from telethon.tl.functions.contacts import ResolveUsernameRequest
             from telethon.tl.types import Channel
 
             status = {'state': 'running', 'scanned': 0, 'candidates': 0,
@@ -450,8 +451,16 @@ def make_app():
 
                 for source in candidates:
                     try:
-                        lookup = int(source) if re.fullmatch(r'-100\d+', source) else source
-                        entity = await client.get_entity(lookup)
+                        username = key(source)
+                        # Numeric IDs and labels with spaces are private/legacy
+                        # records. They cannot be joined without an invite.
+                        if not re.fullmatch(r'[a-z0-9_]{4,32}', username):
+                            status['skipped'] += 1
+                            continue
+                        resolved = await asyncio.wait_for(
+                            client(ResolveUsernameRequest(username)), 10)
+                        entity = next((chat for chat in getattr(resolved, 'chats', [])
+                                       if isinstance(chat, Channel)), None)
                         if not isinstance(entity, Channel) or not (
                                 getattr(entity, 'broadcast', False) or getattr(entity, 'megagroup', False)):
                             status['skipped'] += 1
@@ -471,6 +480,8 @@ def make_app():
                         break
                     except asyncio.CancelledError:
                         raise
+                    except asyncio.TimeoutError:
+                        status['failed'].append({'name': source, 'error': 'Timeout'})
                     except Exception as exc:
                         status['failed'].append({'name': source, 'error': type(exc).__name__})
                 status['state'] = 'done'
