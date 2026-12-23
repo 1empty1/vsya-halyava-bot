@@ -379,6 +379,113 @@ def make_app():
 
     app.router.add_post('/admin/telegram-subscriptions-cleanup', subscription_cleanup)
     app.router.add_get('/admin/telegram-subscriptions-cleanup', subscription_cleanup)
+
+    async def telegram_subscriptions_join_missing(request):
+        """Join public Telegram sources that are present in the scanner database.
+
+        This deliberately uses the database as the allow-list. It never searches
+        for or joins arbitrary dialogs, and it skips private entities and users.
+        """
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', ''),
+                                   os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        if request.method == 'GET':
+            return web.json_response(request.app.get('subscription_join_status', {'state': 'idle'}),
+                                     headers={'Cache-Control': 'no-store'})
+        try:
+            body = await request.json()
+        except (ValueError, json.JSONDecodeError):
+            body = {}
+        if body.get('confirm') != 'join-missing':
+            raise web.HTTPBadRequest(text='Confirmation required')
+        task = request.app.get('subscription_join_task')
+        if task and not task.done():
+            raise web.HTTPConflict(text='Subscription join is already running')
+
+        async def run():
+            import re
+            from telethon.errors import FloodWaitError
+            from telethon.tl.functions.channels import JoinChannelRequest
+            from telethon.tl.types import Channel
+
+            status = {'state': 'running', 'scanned': 0, 'candidates': 0,
+                      'joined': 0, 'skipped': 0, 'failed': []}
+            request.app['subscription_join_status'] = status
+            try:
+                scanner = request.app.get('scanner_store')
+                client = request.app.get('scanner_telegram_client')
+                if scanner is None or client is None or not client.is_connected():
+                    raise RuntimeError('Telegram scanner is not ready')
+
+                def key(value):
+                    value = str(value or '').strip().lower().rstrip('/')
+                    for prefix in ('https://t.me/', 'http://t.me/', 't.me/'):
+                        if value.startswith(prefix):
+                            value = value[len(prefix):]
+                            break
+                    return value.lstrip('@')
+
+                joined = set()
+                async for dialog in client.iter_dialogs():
+                    entity = dialog.entity
+                    if not isinstance(entity, Channel):
+                        continue
+                    joined.update({key(getattr(entity, 'username', None)),
+                                   str(getattr(entity, 'id', '')),
+                                   f"-100{getattr(entity, 'id', '')}"})
+
+                sources = [str(row[0]).strip() for row in scanner.db.execute(
+                    "SELECT name FROM channels WHERE platform='TELEGRAM'")]
+                candidates = []
+                for source in sources:
+                    aliases = {key(source)}
+                    if re.fullmatch(r'-?100?\d+', source):
+                        raw = source.removeprefix('-100').removeprefix('-')
+                        aliases.update({raw, f'-100{raw}'})
+                    if aliases.isdisjoint(joined):
+                        candidates.append(source)
+                status['scanned'] = len(sources)
+                status['candidates'] = len(candidates)
+                status['candidate_names'] = candidates[:200]
+
+                for source in candidates:
+                    try:
+                        lookup = int(source) if re.fullmatch(r'-100\d+', source) else source
+                        entity = await client.get_entity(lookup)
+                        if not isinstance(entity, Channel) or not (
+                                getattr(entity, 'broadcast', False) or getattr(entity, 'megagroup', False)):
+                            status['skipped'] += 1
+                            continue
+                        if not getattr(entity, 'username', None):
+                            status['skipped'] += 1
+                            continue
+                        if not getattr(entity, 'left', False):
+                            status['skipped'] += 1
+                            continue
+                        await client(JoinChannelRequest(entity))
+                        status['joined'] += 1
+                        await asyncio.sleep(0.35)
+                    except FloodWaitError as exc:
+                        status['failed'].append({'name': source, 'error': 'FloodWait',
+                                                 'seconds': exc.seconds})
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        status['failed'].append({'name': source, 'error': type(exc).__name__})
+                status['state'] = 'done'
+            except asyncio.CancelledError:
+                status['state'] = 'cancelled'
+                raise
+            except Exception as exc:
+                status.update(state='failed', error=type(exc).__name__)
+                log.warning('Subscription join failed: %s', type(exc).__name__)
+
+        request.app['subscription_join_task'] = asyncio.create_task(run(), name='subscription-join')
+        return web.json_response({'state': 'running'}, status=202)
+
+    app.router.add_post('/admin/telegram-subscriptions-join-missing', telegram_subscriptions_join_missing)
+    app.router.add_get('/admin/telegram-subscriptions-join-missing', telegram_subscriptions_join_missing)
     async def telegram_backfill(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', ''),
                                    os.environ['WEBHOOK_SECRET']):
