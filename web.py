@@ -569,6 +569,45 @@ def make_app():
             return web.json_response({'error':type(exc).__name__}, status=422)
         return web.json_response({'result': result}, headers={'Cache-Control':'no-store'})
     app.router.add_post('/admin/channels-add', channel_add)
+
+    async def telegram_sources_delete_batch(request):
+        """Remove explicitly confirmed dead Telegram usernames from the source DB."""
+        if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', ''),
+                                   os.environ['WEBHOOK_SECRET']):
+            raise web.HTTPUnauthorized()
+        body = await request.json()
+        names = body.get('names') if isinstance(body, dict) else None
+        if body.get('confirm') != 'delete-invalid' or not isinstance(names, list) or not names:
+            raise web.HTTPBadRequest(text='Confirmation and names are required')
+        if len(names) > 100 or any(not isinstance(name, str) or len(name) > 80 for name in names):
+            raise web.HTTPBadRequest(text='Invalid names list')
+        scanner = request.app.get('scanner_store')
+        if scanner is None:
+            raise web.HTTPServiceUnavailable()
+
+        def source_key(value):
+            value = str(value).strip().lower().rstrip('/')
+            for prefix in ('https://t.me/', 'http://t.me/', 't.me/'):
+                if value.startswith(prefix):
+                    value = value[len(prefix):]
+                    break
+            return value.lstrip('@')
+
+        wanted = {source_key(name) for name in names}
+        removed = []
+        with scanner.db:
+            rows = list(scanner.db.execute("SELECT id,name FROM channels WHERE platform='TELEGRAM'"))
+            for row in rows:
+                if source_key(row['name']) in wanted:
+                    scanner.db.execute('DELETE FROM channels WHERE id=?', (row['id'],))
+                    removed.append(row['name'])
+        await request.app['scanner_checkpoint'].save(scanner)
+        request.app.get('scanner_status', {})['telegram_total'] = scanner.db.execute(
+            "SELECT count(*) FROM channels WHERE platform='TELEGRAM'").fetchone()[0]
+        return web.json_response({'removed': removed, 'count': len(removed)},
+                                 headers={'Cache-Control': 'no-store'})
+
+    app.router.add_post('/admin/telegram-sources-delete-invalid', telegram_sources_delete_batch)
     async def sync_twitch(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
             raise web.HTTPUnauthorized()
