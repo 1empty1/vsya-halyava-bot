@@ -322,6 +322,14 @@ def make_app():
                 if forward_group:
                     keep.update({forward_group, forward_group.removeprefix('-100'),
                                  forward_group.removeprefix('-')})
+                # These sources are handled explicitly by scanner_cloud.py and
+                # may be absent from the generic Telegram source table.
+                keep.update({_telegram_name_key(name) for name in (
+                    'jabka_skin', 'jabkaskinchat', 'givalox',
+                    'bandurka34', 'magicproverka', 'team1uke',
+                    'plusvibeee', 'plusvibeeeChat')})
+                keep.update({'2007494177', '2082305863',
+                             '-1002007494177', '-1002082305863'})
                 candidates = []
                 async for dialog in client.iter_dialogs():
                     entity = dialog.entity
