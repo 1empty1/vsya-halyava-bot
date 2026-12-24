@@ -68,7 +68,7 @@ def parse_target_url(value: str) -> Target | None:
             code = path[1].upper()
             if re.fullmatch(r"[A-Z0-9_-]{3,64}", code):
                 return Target("upgrader", "raffle", code, f"https://{host}/r/{code}", code=code)
-        if path and re.fullmatch(r"[A-Za-z0-9_-]{3,80}", path[0]):
+        if path and re.fullmatch(r"[A-Za-z0-9_-]{2,80}", path[0]):
             slug = path[0].lower()
             return Target("upgrader", "profile", slug, f"https://raffles.upgrader.vip/{slug}", slug=slug)
     if host in CASER_HOSTS:

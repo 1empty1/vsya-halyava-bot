@@ -48,6 +48,7 @@ class ReferralPollerTests(unittest.TestCase):
         targets = [parse_target_url(url) for url in urls]
         self.assertEqual([(t.kind, t.key) for t in targets if t and t.site == "upgrader"],
                          [("profile", "creator"), ("raffle", "ABC123")])
+        self.assertEqual(parse_target_url("https://raffles.upgrader.vip/jj").kind, "profile")
 
     def test_legacy_rows_are_migrated_without_reposting(self):
         conn = sqlite3.connect(self.path)
