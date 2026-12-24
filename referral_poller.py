@@ -1,0 +1,386 @@
+"""Autonomous polling of Upgrader and Caser raffle pages.
+
+Message scanners are useful for low latency, but they cannot discover a raffle
+when the source message was missed.  This module keeps a small persistent queue
+of profile and raffle URLs and polls the public JSON endpoints directly.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+import aiohttp
+
+log = logging.getLogger("scanner.referral")
+
+UPGRADER_HOSTS = {"raffles.upgrader.vip", "raffles.upgrader.pro", "raffles.upgrader.best"}
+CASER_HOSTS = {"raffles.caser.gg", "raffles.caser.one", "raffles.caser.new"}
+URL_PATTERN = re.compile(
+    r"(?:https?://)?(?:raffles\.)?(?:upgrader\.(?:vip|pro|best)|caser\.(?:gg|one|new))\S+",
+    re.IGNORECASE,
+)
+TRAILING_URL_CHARS = ".,;:!?)]}>\"'"
+
+
+@dataclass(frozen=True)
+class Target:
+    site: str
+    kind: str
+    key: str
+    url: str
+    slug: str | None = None
+    code: str | None = None
+
+
+def _clean_url(value: str) -> str:
+    return value.strip().strip(TRAILING_URL_CHARS)
+
+
+def parse_target_url(value: str) -> Target | None:
+    """Parse a profile or an individual raffle URL from either supported site."""
+    raw = _clean_url(value)
+    if not raw:
+        return None
+    if not raw.lower().startswith(("http://", "https://")):
+        raw = "https://" + raw
+    parts = urlsplit(raw)
+    host = parts.netloc.lower().split(":", 1)[0]
+    path = [p for p in parts.path.split("/") if p]
+    if host in UPGRADER_HOSTS:
+        if len(path) >= 2 and path[0].lower() == "r":
+            code = path[1].upper()
+            if re.fullmatch(r"[A-Z0-9_-]{3,64}", code):
+                return Target("upgrader", "raffle", code, f"https://{host}/r/{code}", code=code)
+        if path and re.fullmatch(r"[A-Za-z0-9_-]{3,80}", path[0]):
+            slug = path[0].lower()
+            return Target("upgrader", "profile", slug, f"https://raffles.upgrader.vip/{slug}", slug=slug)
+    if host in CASER_HOSTS:
+        if len(path) >= 3 and path[1].lower() == "r":
+            slug, code = path[0].lower(), path[2].upper()
+            if re.fullmatch(r"[A-Za-z0-9_-]{2,80}", slug) and re.fullmatch(r"[A-Z0-9_-]{3,64}", code):
+                return Target("caser", "raffle", f"{slug}/{code}", f"https://raffles.caser.gg/{slug}/r/{code}", slug=slug, code=code)
+        if path and re.fullmatch(r"[A-Za-z0-9_-]{2,80}", path[0]):
+            slug = path[0].lower()
+            return Target("caser", "profile", slug, f"https://raffles.caser.gg/{slug}", slug=slug)
+    return None
+
+
+def extract_targets(text: str) -> list[Target]:
+    found: list[Target] = []
+    seen: set[tuple[str, str, str]] = set()
+    for match in URL_PATTERN.finditer(text or ""):
+        target = parse_target_url(match.group(0))
+        if target and (target.site, target.kind, target.key) not in seen:
+            found.append(target)
+            seen.add((target.site, target.kind, target.key))
+    return found
+
+
+class ReferralPoller:
+    """Poll known targets and publish each newly observed active raffle once."""
+
+    def __init__(self, db_path, tg_client, forward_group, msg_queue=None):
+        self.db_path = db_path
+        self.tg_client = tg_client
+        self.forward_group = forward_group
+        self.msg_queue = msg_queue
+        self.interval = max(20, int(os.getenv("REFERRAL_POLL_INTERVAL", "45")))
+        self.concurrency = max(2, int(os.getenv("REFERRAL_POLL_CONCURRENCY", "10")))
+        self.timeout = aiohttp.ClientTimeout(total=max(5, int(os.getenv("REFERRAL_HTTP_TIMEOUT", "12"))))
+        self._publish_lock = asyncio.Lock()
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
+    def initialize(self):
+        conn = self._connect()
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS referral_targets (
+                    id INTEGER PRIMARY KEY,
+                    site TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    target_key TEXT NOT NULL,
+                    target_url TEXT NOT NULL,
+                    slug TEXT,
+                    code TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    seeded INTEGER NOT NULL DEFAULT 1,
+                    last_checked TEXT,
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    UNIQUE(site, kind, target_key)
+                );
+                CREATE TABLE IF NOT EXISTS referral_seen (
+                    id INTEGER PRIMARY KEY,
+                    site TEXT NOT NULL,
+                    identity TEXT NOT NULL,
+                    raffle_url TEXT NOT NULL,
+                    slug TEXT,
+                    code TEXT,
+                    payload TEXT,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    published INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(site, identity)
+                );
+                """
+            )
+            # The legacy raffle table is the source of the existing 500+ links.
+            # Copying its identities makes the migration idempotent and prevents
+            # a deployment from reposting everything that was already delivered.
+            rows = conn.execute(
+                "SELECT site, raffle_id, raffle_url, channel, first_seen, last_seen "
+                "FROM raffles WHERE site IN ('upgrader', 'caser')"
+            ).fetchall()
+            now = time.strftime("%Y-%m-%d %H:%M:%S")
+            for site, raffle_id, raffle_url, channel, first_seen, last_seen in rows:
+                identity = self._legacy_identity(site, raffle_id, raffle_url)
+                if identity:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO referral_seen "
+                        "(site,identity,raffle_url,slug,code,payload,first_seen,last_seen,published) "
+                        "VALUES (?,?,?,?,?,?,?,?,1)",
+                        (site, identity, raffle_url, channel, self._legacy_code(site, raffle_id), None,
+                         first_seen or now, last_seen or now),
+                    )
+                target = parse_target_url(raffle_url or "")
+                if target:
+                    self._insert_target(conn, target, seeded=True)
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _legacy_code(site, raffle_id):
+        prefix = f"{site}_"
+        return raffle_id[len(prefix):] if isinstance(raffle_id, str) and raffle_id.startswith(prefix) else None
+
+    @staticmethod
+    def _legacy_identity(site, raffle_id, raffle_url):
+        target = parse_target_url(raffle_url or "")
+        if target and target.kind == "raffle":
+            return target.key
+        code = ReferralPoller._legacy_code(site, raffle_id)
+        return code or (target.key if target else raffle_id)
+
+    @staticmethod
+    def _insert_target(conn, target: Target, seeded=True):
+        conn.execute(
+            "INSERT INTO referral_targets "
+            "(site,kind,target_key,target_url,slug,code,seeded) VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(site,kind,target_key) DO UPDATE SET target_url=excluded.target_url, "
+            "slug=COALESCE(excluded.slug, referral_targets.slug), code=COALESCE(excluded.code, referral_targets.code)",
+            (target.site, target.kind, target.key, target.url, target.slug, target.code, int(bool(seeded))),
+        )
+
+    def register_url(self, value: str, seeded=True):
+        """Register a URL seen by a live message scanner without blocking it."""
+        target = parse_target_url(value)
+        if not target:
+            return None
+        conn = self._connect()
+        try:
+            self._insert_target(conn, target, seeded=seeded)
+            # The message scanner already delivered this exact raffle.  Marking
+            # it published prevents the background poller from sending a copy.
+            if target.kind == "raffle":
+                now = time.strftime("%Y-%m-%d %H:%M:%S")
+                conn.execute(
+                    "INSERT OR IGNORE INTO referral_seen "
+                    "(site,identity,raffle_url,slug,code,first_seen,last_seen,published) VALUES (?,?,?,?,?,?,?,1)",
+                    (target.site, target.key, target.url, target.slug, target.code, now, now),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return target
+
+    async def _request_json(self, session, url):
+        last_error = None
+        for attempt in range(3):
+            try:
+                headers = {
+                    "Accept": "application/json, text/plain, */*",
+                    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+                    "Referer": url.split("/api/", 1)[0] + "/",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+                }
+                async with session.get(url, headers=headers) as response:
+                    if response.status == 404:
+                        return None
+                    if response.status in (403, 429) or response.status >= 500:
+                        raise RuntimeError(f"HTTP {response.status}")
+                    response.raise_for_status()
+                    return await response.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    await asyncio.sleep(1.0 * (attempt + 1))
+        raise last_error or RuntimeError("request failed")
+
+    async def _poll_target(self, session, row):
+        target = Target(row[1], row[2], row[3], row[4], row[5], row[6])
+        try:
+            if target.site == "upgrader" and target.kind == "profile":
+                payload = await self._request_json(session, f"https://raffles.upgrader.vip/api/hosts/{target.slug}")
+                items = (payload or {}).get("active") or []
+                host = (payload or {}).get("host") or {}
+                slug = (host.get("page") or target.slug or "").lower()
+                return target, [(slug, item) for item in items if isinstance(item, dict)], True, None
+            if target.site == "upgrader":
+                payload = await self._request_json(session, f"https://raffles.upgrader.vip/api/raffles/{target.code}")
+                item = (payload or {}).get("raffle") or payload
+                return target, [(target.slug or (item.get("host") or {}).get("page"), item)], False, None
+            if target.kind == "profile":
+                payload = await self._request_json(session, f"https://raffles.caser.gg/api/w/{target.slug}/draws")
+                item = (payload or {}).get("current")
+                return target, ([(target.slug, item)] if isinstance(item, dict) else []), True, None
+            payload = await self._request_json(session, f"https://raffles.caser.gg/api/w/{target.slug}/draws/{target.code}")
+            item = (payload or {}).get("current") or payload
+            return target, [(target.slug, item)], False, None
+        except Exception as exc:
+            return target, [], False, exc
+
+    @staticmethod
+    def _is_active(item):
+        return isinstance(item, dict) and str(item.get("status", "")).lower() in {"active", "open", "running"}
+
+    @staticmethod
+    def _item_code(item):
+        code = item.get("code") if isinstance(item, dict) else None
+        return str(code).upper() if code else None
+
+    def _record(self, target, slug, item, baseline=False):
+        code = self._item_code(item)
+        if not code or not self._is_active(item):
+            return None
+        if target.site == "upgrader":
+            url = f"https://raffles.upgrader.vip/r/{code}"
+            identity = code
+        else:
+            slug = (slug or target.slug or "").lower()
+            url = f"https://raffles.caser.gg/{slug}/r/{code}"
+            identity = f"{slug}/{code}"
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT id,published FROM referral_seen WHERE site=? AND identity=?", (target.site, identity)).fetchone()
+            if row:
+                conn.execute("UPDATE referral_seen SET last_seen=? WHERE id=?", (now, row[0]))
+                conn.commit()
+                return None if row[1] or baseline else {"url": url, "site": target.site, "slug": slug, "code": code, "item": item, "seen_id": row[0]}
+            conn.execute(
+                "INSERT INTO referral_seen (site,identity,raffle_url,slug,code,payload,first_seen,last_seen,published) VALUES (?,?,?,?,?,?,?,?,?)",
+                (target.site, identity, url, slug, code, json.dumps(item, ensure_ascii=False), now, now, int(bool(baseline))),
+            )
+            conn.commit()
+            if baseline:
+                return None
+            seen_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            return {"url": url, "site": target.site, "slug": slug, "code": code, "item": item, "seen_id": seen_id}
+        finally:
+            conn.close()
+
+    def _mark_published(self, seen_id):
+        conn = self._connect()
+        try:
+            conn.execute("UPDATE referral_seen SET published=1 WHERE id=?", (seen_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _set_target_state(self, target, error=None):
+        conn = self._connect()
+        try:
+            now = time.strftime("%Y-%m-%d %H:%M:%S")
+            if error:
+                conn.execute("UPDATE referral_targets SET last_checked=?,fail_count=fail_count+1,last_error=? WHERE site=? AND kind=? AND target_key=?", (now, str(error)[:500], target.site, target.kind, target.key))
+            else:
+                conn.execute("UPDATE referral_targets SET last_checked=?,fail_count=0,last_error=NULL,seeded=0 WHERE site=? AND kind=? AND target_key=?", (now, target.site, target.kind, target.key))
+            conn.commit()
+        finally:
+            conn.close()
+
+    async def _publish(self, event):
+        item = event["item"]
+        title = item.get("title") or item.get("skin", {}).get("name") or item.get("name") or "Новый розыгрыш"
+        source = event["slug"] or "неизвестный профиль"
+        site_name = "Upgrader" if event["site"] == "upgrader" else "Caser"
+        text = (
+            f"🎁 **РОЗЫГРЫШ | {site_name}**\n"
+            f"👤 Профиль: `{source}`\n"
+            f"🎉 {title}\n\n"
+            f"🔗 [Перейти к розыгрышу]({event['url']})\n\n"
+            "🛰 Источник: автоматическая проверка страницы розыгрышей"
+        )
+        async with self._publish_lock:
+            if self.msg_queue:
+                self.msg_queue.put(f"[AUTO RAFFLE] {site_name} {source} {event['code']}\n")
+            if self.forward_group:
+                await self.tg_client.send_message(self.forward_group, text, link_preview=False)
+            self._mark_published(event["seen_id"])
+
+    async def poll_once(self):
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT id,site,kind,target_key,target_url,slug,code,seeded FROM referral_targets WHERE enabled=1 ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return 0
+        sem = asyncio.Semaphore(self.concurrency)
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            async def run(row):
+                async with sem:
+                    return row, await self._poll_target(session, row)
+            results = await asyncio.gather(*(run(row) for row in rows), return_exceptions=False)
+        published = 0
+        for row, (target, items, is_profile, error) in results:
+            if error:
+                self._set_target_state(target, error)
+                continue
+            baseline = bool(row[7])
+            for slug, item in items:
+                if not isinstance(item, dict):
+                    continue
+                # A code endpoint reveals its owner.  Registering that profile
+                # is what makes future giveaways discoverable automatically.
+                owner = (item.get("host") or {}).get("page") if target.site == "upgrader" else slug
+                if owner and target.site == "upgrader":
+                    self.register_url(f"https://raffles.upgrader.vip/{owner}", seeded=True)
+                event = self._record(target, slug, item, baseline=baseline)
+                if event:
+                    try:
+                        await self._publish(event)
+                        published += 1
+                    except Exception as exc:
+                        log.warning("raffle delivery failed site=%s code=%s: %s", target.site, event["code"], exc)
+            self._set_target_state(target)
+        return published
+
+    async def run(self):
+        self.initialize()
+        while True:
+            started = time.monotonic()
+            try:
+                count = await self.poll_once()
+                if count:
+                    log.info("published %s automatically discovered raffles", count)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("referral poll cycle failed")
+            await asyncio.sleep(max(1, self.interval - (time.monotonic() - started)))
+
