@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -103,6 +104,9 @@ class ReferralPoller:
         self.interval = max(20, int(os.getenv("REFERRAL_POLL_INTERVAL", "45")))
         self.concurrency = max(2, int(os.getenv("REFERRAL_POLL_CONCURRENCY", "10")))
         self.timeout = aiohttp.ClientTimeout(total=max(5, int(os.getenv("REFERRAL_HTTP_TIMEOUT", "12"))))
+        self.sitemap_url = os.getenv("UPGRADER_SITEMAP_URL", "https://raffles.upgrader.vip/sitemap.xml")
+        self.sitemap_interval = max(300, int(os.getenv("REFERRAL_SITEMAP_INTERVAL", "900")))
+        self._last_sitemap_refresh = 0.0
         self._publish_lock = asyncio.Lock()
         self._initialized = False
 
@@ -222,6 +226,41 @@ class ReferralPoller:
         finally:
             conn.close()
         return target
+
+    @staticmethod
+    def extract_sitemap_urls(xml_body: bytes | str) -> list[str]:
+        """Return only valid URL locations from a sitemap XML document."""
+        root = ET.fromstring(xml_body)
+        return [node.text.strip() for node in root.iter() if node.tag.rsplit("}", 1)[-1] == "loc" and node.text and node.text.strip()]
+
+    async def refresh_sitemap(self, session):
+        """Discover profiles and raffle pages listed by Upgrader's sitemap."""
+        now = time.monotonic()
+        if now - self._last_sitemap_refresh < self.sitemap_interval:
+            return 0
+        self._last_sitemap_refresh = now
+        try:
+            async with session.get(self.sitemap_url, headers={"Accept": "application/xml,text/xml,*/*", "User-Agent": "Mozilla/5.0"}) as response:
+                response.raise_for_status()
+                body = await response.read()
+            targets = []
+            for value in self.extract_sitemap_urls(body):
+                target = parse_target_url(value)
+                if target and target.site == "upgrader":
+                    targets.append(target)
+            conn = self._connect()
+            try:
+                for target in targets:
+                    self._insert_target(conn, target, seeded=True)
+                conn.commit()
+            finally:
+                conn.close()
+            log.info("Upgrader sitemap refreshed urls=%s profiles=%s raffles=%s", len(targets),
+                     sum(t.kind == "profile" for t in targets), sum(t.kind == "raffle" for t in targets))
+            return len(targets)
+        except Exception as exc:
+            log.warning("Upgrader sitemap refresh failed: %s", type(exc).__name__)
+            return 0
 
     async def _request_json(self, session, url):
         last_error = None
@@ -358,6 +397,7 @@ class ReferralPoller:
             return 0
         sem = asyncio.Semaphore(self.concurrency)
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            await self.refresh_sitemap(session)
             async def run(row):
                 async with sem:
                     return row, await self._poll_target(session, row)

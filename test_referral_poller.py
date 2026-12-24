@@ -34,6 +34,17 @@ class ReferralPollerTests(unittest.TestCase):
         self.assertEqual((caser.site, caser.slug, caser.code), ("caser", "creator", "X9Y8Z7"))
         self.assertEqual(len(extract_targets("https://raffles.upgrader.vip/host and https://raffles.upgrader.vip/host")), 1)
 
+    def test_extracts_sitemap_profile_and_raffle_urls(self):
+        xml = b'''<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+            <url><loc>https://raffles.upgrader.vip/creator</loc></url>
+            <url><loc>https://raffles.upgrader.vip/r/ABC123</loc></url>
+            <url><loc>https://example.com/ignored</loc></url>
+        </urlset>'''
+        urls = ReferralPoller.extract_sitemap_urls(xml)
+        targets = [parse_target_url(url) for url in urls]
+        self.assertEqual([(t.kind, t.key) for t in targets if t and t.site == "upgrader"],
+                         [("profile", "creator"), ("raffle", "ABC123")])
+
     def test_legacy_rows_are_migrated_without_reposting(self):
         conn = sqlite3.connect(self.path)
         conn.execute(
