@@ -79,6 +79,15 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.update({'message': {'message_id': 1, 'from': {'id': 875615377}, 'chat': {'id': -200, 'type': 'group'}, 'text': '/addtg example'}})
         self.assertEqual(self.admin.jobs(), [])
 
+    async def test_group_delivery_switch_persists(self):
+        cb = {'id':'switch-1','from':{'id':875615377},
+              'message':{'message_id':20,'chat':{'id':875615377,'type':'private'}},
+              'data':'adm:group:upgrader'}
+        await self.bot.update({'callback_query': cb})
+        self.assertEqual(self.store.get('group_delivery:upgrader'), '1')
+        await self.bot.update({'callback_query': {**cb, 'id':'switch-2'}})
+        self.assertEqual(self.store.get('group_delivery:upgrader'), '0')
+
     async def test_duplicate_pending_source_not_enqueued(self):
         for mid, name in [(80, '@Example'), (81, 'https://t.me/example')]:
             await self.bot.update({'message': {'message_id': mid, 'from': {'id':875615377}, 'chat': {'id':875615377,'type':'private'}, 'text':'/addtg '+name}})

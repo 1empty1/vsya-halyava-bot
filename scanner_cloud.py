@@ -1263,10 +1263,28 @@ async def start_scanners(msg_queue, runtime=None):
         if runtime is not None:
             await runtime['scanner_checkpoint'].save(runtime['scanner_store'])
 
+    group_only_categories = {'betboom', 'upgrader', 'caser'}
+
+    def group_enabled(site):
+        site = str(site).lower()
+        if site not in group_only_categories or runtime is None:
+            return True
+        return runtime['store'].get(f'group_delivery:{site}', '0') == '1'
+
+    def personal_enqueue(body, categories, event_key):
+        if runtime is None or not body:
+            return 0
+        added = runtime['bot'].store.enqueue_generated(event_key, body, categories)
+        if added:
+            runtime['bot'].delivery_ready.set()
+            runtime['persist_event'].set()
+        return added
+
     async def send_queued(body, token):
         await raffle_delivery.telegram_send(tg_client, TG_FORWARD_GROUP, body, token)
 
-    outbox = raffle_delivery.Outbox(DB_PATH, send_queued, save_giveaways, msg_queue.status)
+    outbox = raffle_delivery.Outbox(DB_PATH, send_queued, save_giveaways, msg_queue.status,
+                                    group_enabled=group_enabled, personal_enqueue=personal_enqueue)
     twitch_bot.outbox = outbox
 
     index = SourceIndex(runtime['scanner_store'].db, lambda: get_channels('TELEGRAM'),

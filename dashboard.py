@@ -186,8 +186,19 @@ def render(admin, owner, screen, brand=None, page=0):
     elif screen == 'partners':
         text, rows = partners(db,b,brand,page,set(s.get('twitch_live_channels',[])))
     else:
-        text = '⚙️ <b>Настройки</b>\n\nВид главного экрана меняется только для тебя. Личные подписки не влияют на общую ленту.'
+        group_sites = [('betboom', 'BetBoom'), ('upgrader', 'Upgrader'), ('caser', 'Caser')]
+        group_lines = []
+        group_buttons = []
+        for key, label in group_sites:
+            enabled = admin.bot.store.get(f'group_delivery:{key}', '0') == '1'
+            group_lines.append(f"{'✅' if enabled else '🚫'} {label} · {'в общей группе' if enabled else 'только в личке'}")
+            group_buttons.append(b(('✅ ' if enabled else '🚫 ') + label, f'group:{key}'))
+        text = ('⚙️ <b>Настройки</b>\n\n'
+                'Переключатели ниже управляют только общей группой.\n'
+                'Личные подписки пользователей сохраняются независимо.\n\n'
+                '<b>Общая группа</b>\n' + '\n'.join(group_lines))
         rows = [[b(('' if compact else '✓ ')+'Подробно','view:0'),b(('✓ ' if compact else '')+'Кратко','view:1')],
+                group_buttons,
                 [b('🔔 Мои подписки','subscriptions'),b('🕘 Операции','jobs')]]
     refresh = f'brand:{brand}:{page}' if brand in GROUPS else screen
     footer = [b('‹ Меню','home')] if screen != 'home' else []

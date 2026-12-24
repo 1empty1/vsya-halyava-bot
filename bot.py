@@ -1,6 +1,7 @@
 """Opt-in delivery of verified scanner posts from the existing Telegram feed."""
 import asyncio
 import feed
+import hashlib
 import json
 import logging
 import os
@@ -77,6 +78,8 @@ class Store:
             self.db.execute('ALTER TABLE deliveries ADD COLUMN variants TEXT')
         if 'queued_at' not in delivery_columns:
             self.db.execute('ALTER TABLE deliveries ADD COLUMN queued_at REAL')
+        if 'body' not in delivery_columns:
+            self.db.execute('ALTER TABLE deliveries ADD COLUMN body TEXT')
         self.db.execute("CREATE INDEX IF NOT EXISTS ready_delivery ON deliveries(id,due) WHERE state='pending'")
         columns = {r[1] for r in self.db.execute('PRAGMA table_info(users)')}
         for name, definition in [('banned','INTEGER NOT NULL DEFAULT 0'),('username',"TEXT NOT NULL DEFAULT ''"),('display_name',"TEXT NOT NULL DEFAULT ''")]:
@@ -152,6 +155,29 @@ class Store:
                 ) ORDER BY id
             """, (chat_id, message_id, json.dumps(keys), json.dumps(variants,ensure_ascii=False) if variants else None,
                   time.time(), *keys)).rowcount
+
+    def enqueue_generated(self, event_key, body, categories):
+        """Queue a generated post without requiring a copyable group message."""
+        if not body or not categories:
+            return 0
+        keys = sorted(set(categories) & set(CATEGORIES))
+        if not keys:
+            return 0
+        digest = hashlib.sha256(str(event_key).encode('utf-8')).hexdigest()
+        chat_id = -10**15 - (int(digest[:12], 16) & ((1 << 50) - 1))
+        message_id = int(digest[12:28], 16) & ((1 << 62) - 1)
+        with self.db:
+            new = self.db.execute('INSERT OR IGNORE INTO posts VALUES(?,?)', (chat_id, message_id)).rowcount
+            if not new:
+                return 0
+            placeholders = ','.join('?' for _ in keys)
+            return self.db.execute(f"""
+                INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories,body,queued_at)
+                SELECT id,?,?,?,?,? FROM users
+                WHERE active=1 AND banned=0 AND EXISTS (
+                    SELECT 1 FROM preferences WHERE user_id=users.id AND category IN ({placeholders})
+                ) ORDER BY id
+            """, (chat_id, message_id, json.dumps(keys), body, time.time(), *keys)).rowcount
 
     def pending(self):
         return self.db.execute("SELECT * FROM deliveries WHERE state='pending' AND due<=? ORDER BY id LIMIT 50", (time.time(),)).fetchall()
@@ -308,6 +334,9 @@ class Bot:
         return self.store.pending()
 
     async def send_delivery(self, row):
+        if row['body']:
+            return await self.api('sendMessage', chat_id=row['user_id'], text=row['body'],
+                                  parse_mode='HTML', link_preview_options={'is_disabled': True})
         if row['variants']:
             variants = json.loads(row['variants'])
             chosen = self.store.preferences(row['user_id']) & variants.keys()

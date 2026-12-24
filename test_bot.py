@@ -15,6 +15,11 @@ class BotTests(unittest.TestCase):
  def test_filter_and_dedup(self):
   self.store.toggle(1,'betboom');self.store.toggle(2,'caser');self.store.enqueue(-1,7,{'betboom'});self.store.enqueue(-1,7,{'betboom'})
   rows=self.store.pending();self.assertEqual(len(rows),1);self.assertEqual(rows[0]['user_id'],1)
+ def test_generated_delivery_is_personal_and_idempotent(self):
+  self.store.all_on(1);body='<b>🎁 Upgrader</b>'
+  self.assertEqual(self.store.enqueue_generated('raffle:one',body,{'upgrader'}),1)
+  self.assertEqual(self.store.enqueue_generated('raffle:one',body,{'upgrader'}),0)
+  self.assertEqual(self.store.pending()[0]['body'],body)
  def test_stop_cancels_queue(self):
   self.store.toggle(1,'betboom');self.store.enqueue(-1,7,{'betboom'});self.store.stop(1);self.assertEqual(self.store.pending(),[])
  def test_unsubscribe_cancels_category(self):

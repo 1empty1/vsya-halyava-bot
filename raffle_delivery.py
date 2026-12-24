@@ -101,9 +101,11 @@ async def telegram_send(client, destination, body, token):
 
 
 class Outbox:
-    def __init__(self, path, send, persist=None, status=None):
+    def __init__(self, path, send, persist=None, status=None, group_enabled=None, personal_enqueue=None):
         self.path, self.send, self.persist = path, send, persist
         self.status = status if status is not None else {}
+        self.group_enabled = group_enabled or (lambda site: True)
+        self.personal_enqueue = personal_enqueue
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.blocked = 0
@@ -124,10 +126,23 @@ class Outbox:
             for site, key, url in items:
                 if reserve(db, name, site, key, url):
                     accepted.append({'site': 'BetBoom' if site == 'betboom' else site.capitalize(), 'url': url})
-            for body in feed.raffle_posts(accepted, platform, name, origin):
+            # Keep enabled sites in the public outbox. Disabled sites bypass the
+            # group and are queued directly for users who selected that site.
+            enabled = [item for item in accepted if self.group_enabled(item['site'].lower())]
+            private = [item for item in accepted if not self.group_enabled(item['site'].lower())]
+            for body in feed.raffle_posts(enabled, platform, name, origin):
                 put(db, body)
+            if private and self.personal_enqueue:
+                for index, body in enumerate(feed.raffle_posts(private, platform, name, origin)):
+                    sites = {item['site'].lower() for item in private}
+                    self.personal_enqueue(
+                        body,
+                        sites,
+                        f"raffle:{platform}:{name}:{origin or ''}:{','.join(sorted(item['url'] for item in private))}:{index}",
+                    )
         if accepted:
-            self.wake.set()
+            if enabled:
+                self.wake.set()
             log.info('Queued raffles source=%s count=%d', platform, len(accepted))
         return len(accepted)
 

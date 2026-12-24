@@ -198,6 +198,13 @@ class Admin:
             self.signal()
             await self.show(owner,'⏳ Удаление принято. Сообщу результат после сохранения.',[[b('📋 К списку',f"list:{state['kind']}:{state['page']}"),b('🕘 Операции','jobs')]],mid)
             return True
+        if action == 'group' and len(parts) == 3 and parts[2] in {'betboom', 'upgrader', 'caser'}:
+            key = f'group_delivery:{parts[2]}'
+            enabled = self.bot.store.get(key, '0') == '1'
+            self.bot.store.set(key, '0' if enabled else '1')
+            self.signal()
+            await self.panel(owner, 'settings', mid)
+            return True
         self.set_ui(owner,{})
         if action in dashboard.SCREENS:
             await self.panel(owner,action,mid)

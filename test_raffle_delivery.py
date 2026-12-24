@@ -43,6 +43,16 @@ class GroupDelivery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(q.raffles('raffles.caser.one/wise','TELEGRAM',stamp,[]), expected)
         self.assertEqual(q.raffles(CA,'TWITCH','wise',[]),1)
 
+    def test_disabled_sites_bypass_group_to_personal_callback(self):
+        personal = []
+        q = delivery.Outbox(self.path, self.send, self.save,
+                            group_enabled=lambda site: False if site in {'upgrader', 'caser', 'betboom'} else True,
+                            personal_enqueue=lambda body, categories, key: personal.append((body, categories, key)))
+        self.assertEqual(q.raffles(UP + ' ' + CA, 'TWITCH', 'one', []), 2)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM group_outbox').fetchone()[0], 0)
+        self.assertEqual(len(personal), 1)
+        self.assertEqual(personal[0][1], {'upgrader', 'caser'})
+
     async def test_restart_same_token_and_unblocked_other_message(self):
         self.send.side_effect = [TimeoutError(), None]
         self.queue.raffles('', 'TWITCH', 'foo', [('betboom_xyz','https://betboom.ru/freestream/xyz')])
