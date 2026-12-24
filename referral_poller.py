@@ -24,6 +24,7 @@ log = logging.getLogger("scanner.referral")
 UPGRADER_HOSTS = {"raffles.upgrader.vip", "raffles.upgrader.pro", "raffles.upgrader.best"}
 CASER_HOSTS = {"raffles.caser.gg", "raffles.caser.one", "raffles.caser.new"}
 CASER_API_BASE = os.getenv("CASER_API_BASE", "https://raffles.caser.one").rstrip("/")
+CASER_PUBLIC_BASE = os.getenv("CASER_PUBLIC_BASE", "https://raffles.caser.new").rstrip("/")
 URL_PATTERN = re.compile(
     r"(?:https?://)?(?:raffles\.)?(?:upgrader\.(?:vip|pro|best)|caser\.(?:gg|one|new))\S+",
     re.IGNORECASE,
@@ -73,10 +74,10 @@ def parse_target_url(value: str) -> Target | None:
         if len(path) >= 3 and path[1].lower() == "r":
             slug, code = path[0].lower(), path[2].upper()
             if re.fullmatch(r"[A-Za-z0-9_-]{2,80}", slug) and re.fullmatch(r"[A-Z0-9_-]{3,64}", code):
-                return Target("caser", "raffle", f"{slug}/{code}", f"https://raffles.caser.gg/{slug}/r/{code}", slug=slug, code=code)
+                return Target("caser", "raffle", f"{slug}/{code}", f"{CASER_PUBLIC_BASE}/{slug}/r/{code}", slug=slug, code=code)
         if path and re.fullmatch(r"[A-Za-z0-9_-]{2,80}", path[0]):
             slug = path[0].lower()
-            return Target("caser", "profile", slug, f"https://raffles.caser.gg/{slug}", slug=slug)
+            return Target("caser", "profile", slug, f"{CASER_PUBLIC_BASE}/{slug}", slug=slug)
     return None
 
 
@@ -286,7 +287,7 @@ class ReferralPoller:
             identity = code
         else:
             slug = (slug or target.slug or "").lower()
-            url = f"https://raffles.caser.gg/{slug}/r/{code}"
+            url = f"{CASER_PUBLIC_BASE}/{slug}/r/{code}"
             identity = f"{slug}/{code}"
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         conn = self._connect()
