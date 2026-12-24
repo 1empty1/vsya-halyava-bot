@@ -25,6 +25,8 @@ class GiveawayTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(len(calls),3)
   self.assertEqual({n.args[1].value for n in calls}, {'TWITCH','TELEGRAM','KICK'})
   self.assertTrue(any('link_src' in ast.unparse(n) for n in calls))
+  telegram=next(n for n in calls if isinstance(n.args[1],ast.Constant) and n.args[1].value=='TELEGRAM')
+  self.assertIn('telegram_buttons',ast.unparse(telegram))
  def test_private_channel_giveaway_source(self):
   import ast
   tree=ast.parse(Path(__file__).with_name('scanner_cloud.py').read_text(encoding='utf-8-sig'))

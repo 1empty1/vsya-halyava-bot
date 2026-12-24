@@ -1379,7 +1379,10 @@ async def start_scanners(msg_queue, runtime=None):
                     'Photo OCR received chat=%s post=%s age=%s lookup=%.3fs',
                     event.chat_id, post_id, round(age, 3) if age is not None else 'unknown',
                     time.monotonic() - received_at)
-            magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
+            # Giveaway URLs are commonly hidden behind the participation button.
+            # Include button URLs in the live path just as backfill already does.
+            magic_giveaways.enqueue(text + ' ' + link_src + ' ' + telegram_buttons(event.message),
+                                    'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
             dogdrop_giveaways.enqueue(text + ' ' + link_src + ' ' + telegram_buttons(event.message), 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
             raffle_text = text + ' ' + link_src + ' ' + telegram_buttons(event.message)
             if TG_FORWARD_GROUP and outbox.raffles(
