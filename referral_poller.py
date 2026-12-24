@@ -8,6 +8,7 @@ of profile and raffle URLs and polls the public JSON endpoints directly.
 from __future__ import annotations
 
 import asyncio
+from html import escape
 import json
 import logging
 import os
@@ -415,9 +416,9 @@ class ReferralPoller:
             elif self.personal_enqueue:
                 private_text = (
                     f"🎁 РОЗЫГРЫШ | {site_name}\n"
-                    f"👤 Профиль: {source}\n"
-                    f"🎉 {title}\n\n"
-                    f"🔗 Перейти к розыгрышу: {event['url']}\n\n"
+                    f"👤 Профиль: {escape(str(source))}\n"
+                    f"🎉 {escape(str(title))}\n\n"
+                    f"🔗 Перейти к розыгрышу: {escape(str(event['url']))}\n\n"
                     "🛰 Источник: автоматическая проверка страницы розыгрышей"
                 )
                 self.personal_enqueue(
