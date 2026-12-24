@@ -1,0 +1,63 @@
+import asyncio
+import os
+import sqlite3
+import tempfile
+import unittest
+
+from referral_poller import ReferralPoller, Target, extract_targets, parse_target_url
+
+
+class ReferralPollerTests(unittest.TestCase):
+    def setUp(self):
+        self.path = tempfile.mktemp(suffix=".sqlite3")
+        conn = sqlite3.connect(self.path)
+        conn.execute(
+            "CREATE TABLE raffles (id INTEGER PRIMARY KEY, channel TEXT, site TEXT, raffle_url TEXT, "
+            "raffle_id TEXT, first_seen TEXT, last_seen TEXT, message_count INTEGER, status TEXT)"
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+
+    def test_parses_profile_and_full_raffle_urls(self):
+        upgrader = parse_target_url("https://raffles.upgrader.best/r/AbC123")
+        caser = parse_target_url("https://raffles.caser.gg/creator/r/X9Y8Z7")
+        self.assertEqual((upgrader.site, upgrader.kind, upgrader.code), ("upgrader", "raffle", "ABC123"))
+        self.assertEqual((caser.site, caser.slug, caser.code), ("caser", "creator", "X9Y8Z7"))
+        self.assertEqual(len(extract_targets("https://raffles.upgrader.vip/host and https://raffles.upgrader.vip/host")), 1)
+
+    def test_legacy_rows_are_migrated_without_reposting(self):
+        conn = sqlite3.connect(self.path)
+        conn.execute(
+            "INSERT INTO raffles VALUES (1,'creator','caser','https://raffles.caser.gg/creator/r/X9Y8Z7',"
+            "'caser_X9Y8Z7','2026-01-01','2026-01-01',1,'active')"
+        )
+        conn.commit()
+        conn.close()
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        conn = sqlite3.connect(self.path)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM referral_seen").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT published FROM referral_seen").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM referral_targets").fetchone()[0], 1)
+        conn.close()
+
+    def test_first_profile_poll_is_baseline_and_new_code_is_notified(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        target = Target("upgrader", "profile", "host", "https://raffles.upgrader.vip/host", "host")
+        item = {"code": "ABC123", "status": "active", "title": "Knife"}
+        self.assertIsNone(poller._record(target, "host", item, baseline=True))
+        self.assertIsNone(poller._record(target, "host", item, baseline=False))
+        item2 = {"code": "DEF456", "status": "active", "title": "Gloves"}
+        event = poller._record(target, "host", item2, baseline=False)
+        self.assertEqual((event["code"], event["url"]), ("DEF456", "https://raffles.upgrader.vip/r/DEF456"))
+
+
+if __name__ == "__main__":
+    unittest.main()
