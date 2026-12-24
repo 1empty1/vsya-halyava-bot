@@ -23,6 +23,7 @@ log = logging.getLogger("scanner.referral")
 
 UPGRADER_HOSTS = {"raffles.upgrader.vip", "raffles.upgrader.pro", "raffles.upgrader.best"}
 CASER_HOSTS = {"raffles.caser.gg", "raffles.caser.one", "raffles.caser.new"}
+CASER_API_BASE = os.getenv("CASER_API_BASE", "https://raffles.caser.one").rstrip("/")
 URL_PATTERN = re.compile(
     r"(?:https?://)?(?:raffles\.)?(?:upgrader\.(?:vip|pro|best)|caser\.(?:gg|one|new))\S+",
     re.IGNORECASE,
@@ -258,10 +259,10 @@ class ReferralPoller:
                 item = (payload or {}).get("raffle") or payload
                 return target, [(target.slug or (item.get("host") or {}).get("page"), item)], False, None
             if target.kind == "profile":
-                payload = await self._request_json(session, f"https://raffles.caser.gg/api/w/{target.slug}/draws")
+                payload = await self._request_json(session, f"{CASER_API_BASE}/api/w/{target.slug}/draws")
                 item = (payload or {}).get("current")
                 return target, ([(target.slug, item)] if isinstance(item, dict) else []), True, None
-            payload = await self._request_json(session, f"https://raffles.caser.gg/api/w/{target.slug}/draws/{target.code}")
+            payload = await self._request_json(session, f"{CASER_API_BASE}/api/w/{target.slug}/draws/{target.code}")
             item = (payload or {}).get("current") or payload
             return target, [(target.slug, item)], False, None
         except Exception as exc:
