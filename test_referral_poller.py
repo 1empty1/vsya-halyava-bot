@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import AsyncMock
 
 from referral_poller import ReferralPoller, Target, extract_targets, parse_target_url
 
@@ -90,6 +91,22 @@ class ReferralPollerTests(unittest.TestCase):
         conn = sqlite3.connect(self.path)
         self.assertEqual(conn.execute("SELECT published FROM referral_seen").fetchone()[0], 1)
         conn.close()
+
+    def test_disabled_site_uses_personal_callback(self):
+        personal = []
+        poller = ReferralPoller(self.path, AsyncMock(), -100, group_enabled=lambda site: False,
+                                personal_enqueue=lambda body, categories, key: personal.append((body, categories, key)))
+        poller.initialize()
+        conn = sqlite3.connect(self.path)
+        conn.execute("INSERT INTO referral_seen(site,identity,raffle_url,slug,code,first_seen,last_seen) VALUES(?,?,?,?,?,?,?)",
+                     ('upgrader', 'ABC123', 'https://raffles.upgrader.vip/r/ABC123', 'host', 'ABC123', 'now', 'now'))
+        seen_id = conn.execute('SELECT id FROM referral_seen').fetchone()[0]
+        conn.commit(); conn.close()
+        event = {'site':'upgrader','slug':'host','code':'ABC123','url':'https://raffles.upgrader.vip/r/ABC123',
+                 'title':'Knife','item':{},'seen_id':seen_id}
+        asyncio.run(poller._publish(event))
+        poller.tg_client.send_message.assert_not_awaited()
+        self.assertEqual(personal[0][1], {'upgrader'})
 
 
 if __name__ == "__main__":

@@ -1280,6 +1280,9 @@ async def start_scanners(msg_queue, runtime=None):
             runtime['persist_event'].set()
         return added
 
+    referral_poller.group_enabled = group_enabled
+    referral_poller.personal_enqueue = personal_enqueue
+
     async def send_queued(body, token):
         await raffle_delivery.telegram_send(tg_client, TG_FORWARD_GROUP, body, token)
 

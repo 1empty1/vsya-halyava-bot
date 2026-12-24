@@ -96,11 +96,14 @@ def extract_targets(text: str) -> list[Target]:
 class ReferralPoller:
     """Poll known targets and publish each newly observed active raffle once."""
 
-    def __init__(self, db_path, tg_client, forward_group, msg_queue=None):
+    def __init__(self, db_path, tg_client, forward_group, msg_queue=None,
+                 group_enabled=None, personal_enqueue=None):
         self.db_path = db_path
         self.tg_client = tg_client
         self.forward_group = forward_group
         self.msg_queue = msg_queue
+        self.group_enabled = group_enabled or (lambda site: True)
+        self.personal_enqueue = personal_enqueue
         self.interval = max(20, int(os.getenv("REFERRAL_POLL_INTERVAL", "45")))
         self.concurrency = max(2, int(os.getenv("REFERRAL_POLL_CONCURRENCY", "10")))
         self.timeout = aiohttp.ClientTimeout(total=max(5, int(os.getenv("REFERRAL_HTTP_TIMEOUT", "12"))))
@@ -407,8 +410,20 @@ class ReferralPoller:
         async with self._publish_lock:
             if self.msg_queue:
                 self.msg_queue.put(f"[AUTO RAFFLE] {site_name} {source} {event['code']}\n")
-            if self.forward_group:
+            if self.forward_group and self.group_enabled(event['site']):
                 await self.tg_client.send_message(self.forward_group, text, link_preview=False)
+            elif self.personal_enqueue:
+                private_text = (
+                    f"🎁 РОЗЫГРЫШ | {site_name}\n"
+                    f"👤 Профиль: {source}\n"
+                    f"🎉 {title}\n\n"
+                    f"🔗 Перейти к розыгрышу: {event['url']}\n\n"
+                    "🛰 Источник: автоматическая проверка страницы розыгрышей"
+                )
+                self.personal_enqueue(
+                    private_text, {event['site']},
+                    f"referral:{event['site']}:{event['code']}:{event['url']}",
+                )
             self._mark_published(event["seen_id"])
 
     async def poll_once(self):
