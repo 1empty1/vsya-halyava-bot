@@ -102,6 +102,7 @@ class ReferralPoller:
         self.concurrency = max(2, int(os.getenv("REFERRAL_POLL_CONCURRENCY", "10")))
         self.timeout = aiohttp.ClientTimeout(total=max(5, int(os.getenv("REFERRAL_HTTP_TIMEOUT", "12"))))
         self._publish_lock = asyncio.Lock()
+        self._initialized = False
 
     def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=30)
@@ -109,6 +110,8 @@ class ReferralPoller:
         return conn
 
     def initialize(self):
+        if self._initialized:
+            return
         conn = self._connect()
         try:
             conn.executescript(
@@ -169,6 +172,7 @@ class ReferralPoller:
             seen_count = conn.execute("SELECT COUNT(*) FROM referral_seen").fetchone()[0]
             log.info("Referral poller initialized targets=%s seen=%s interval=%ss concurrency=%s",
                      target_count, seen_count, self.interval, self.concurrency)
+            self._initialized = True
         finally:
             conn.close()
 
