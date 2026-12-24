@@ -159,6 +159,10 @@ class ReferralPoller:
                 if target:
                     self._insert_target(conn, target, seeded=True)
             conn.commit()
+            target_count = conn.execute("SELECT COUNT(*) FROM referral_targets WHERE enabled=1").fetchone()[0]
+            seen_count = conn.execute("SELECT COUNT(*) FROM referral_seen").fetchone()[0]
+            log.info("Referral poller initialized targets=%s seen=%s interval=%ss concurrency=%s",
+                     target_count, seen_count, self.interval, self.concurrency)
         finally:
             conn.close()
 
