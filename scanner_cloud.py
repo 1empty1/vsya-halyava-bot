@@ -3,24 +3,18 @@ from telethon.sessions import StringSession
 from types import SimpleNamespace
 notification = SimpleNamespace(notify=lambda **kwargs: None)
 import asyncio
-import json
-import feed
-import raffle_delivery
 import hashlib
-import logging
 import re
 import time
 import sqlite3
 import aiohttp
-from bandwidth import trace, traffic
 from queue import Queue
 from twitchio.ext import commands
 from telethon import TelegramClient, events
-from telegram_runtime import MeteredConnection, SourceIndex, priority_history, monitor_loop
+from telethon.network.connection import ConnectionTcpMTProxyRandomizedIntermediate
 import os
 from telegram_runtime import ChatResolver, TimedTelegramClient, supervise_telegram, setup_timing_log, event_age, telegram_status
 from promo_hints import resolve_masked_promo
-from cs2gold_monitor import CS2GoldRaffleMonitor, fetch_cs2gold_raffle
 APP_DIR = os.getenv('SCANNER_DATA_DIR', '/tmp/halyava')
 DB_PATH = os.path.join(APP_DIR, 'scanner.sqlite3')
 PROMO_PATTERN = re.compile('MD-[A-Z0-9\\*?]{4}-[A-Z0-9\\*?]{4}(?:-[A-Z0-9\\*?]{4})?(?!-[A-Z0-9\\*?])', re.IGNORECASE)
@@ -177,6 +171,12 @@ LINK_PATTERN = re.compile('(?:https?://)?(?:www\\.)?magic-drop\\.win/case/[-\\w]
 DAST_LINK_PATTERN = re.compile('(?:https?://)?(?:www\\.)?(?:dast\\.skin|dastskin\\.cc)', re.IGNORECASE)
 UPGRADER_PATTERN = re.compile('(?:https?://)?(?:[\\w\\-]+\\.)?upgrader\\.[a-z]{2,}/(\\w+)', re.IGNORECASE)
 CASER_PATTERN = re.compile('(?:https?://)?(?:[\\w\\-]+\\.)?caser\\.[a-z]{2,}/(\\w+)', re.IGNORECASE)
+RAFFLES_UPGRADER_PATTERN = re.compile('(?:https?://)?(?:[\\w\\-]+\\.)*upgrader\\.[a-z]{2,}/r/([A-Z0-9]+)', re.IGNORECASE)
+RAFFLES_UPGRADER_USERNAME_PATTERN = re.compile('(?:https?://)?raffles\\.upgrader\\.[a-z]{2,}/(?!r/)([a-z0-9_]{3,})', re.IGNORECASE)
+RAFFLES_CASER_PATTERN = re.compile('(?:https?://)?raffles\\.caser\\.[a-z]{2,}/([\\w\\-]+)(?!/r/)', re.IGNORECASE)
+ANY_UPGRADER_RAFFLE = re.compile('(?:https?://)?(?:[\\w\\-]+\\.)*upgrader\\.[a-z]{2,}/r/[A-Z0-9]+', re.IGNORECASE)
+ANY_UPGRADER_RAFFLE_USERNAME = re.compile('(?:https?://)?raffles\\.upgrader\\.[a-z]{2,}/[a-z0-9_]+', re.IGNORECASE)
+ANY_CASER_RAFFLE = re.compile('(?:https?://)?raffles\\.caser\\.[a-z]{2,}/[\\w\\-]+(?:/r/[A-Z0-9_-]+)?', re.IGNORECASE)
 TWITCH_TOKEN = os.environ['TWITCH_TOKEN']
 TG_API_ID = int(os.environ['TG_API_ID'])
 TG_API_HASH = os.environ['TG_API_HASH']
@@ -205,7 +205,6 @@ def is_jabka_source(chat_username, chat_id):
     key = _chat_key(chat_id)
     return key in (_chat_key(JABKA_CHANNEL_ID), _chat_key(JABKA_CHAT_ID))
 SEEN_PROMOS = set()
-SEEN_OCR_POSTS = set()
 LAST_VK_POSTS = {}
 
 def load_seen_promos_from_db():
@@ -219,29 +218,6 @@ def load_seen_promos_from_db():
     except:
         pass
 
-def load_seen_ocr_posts_from_db():
-    global SEEN_OCR_POSTS
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        rows = conn.execute('SELECT channel,message_id,photo_ids FROM ocr_posts').fetchall()
-        conn.close()
-        SEEN_OCR_POSTS = {(channel, message_id, tuple(json.loads(photo_ids)))
-                          for channel, message_id, photo_ids in rows}
-    except sqlite3.OperationalError:
-        SEEN_OCR_POSTS = set()
-
-def save_ocr_post(key):
-    channel, message_id, photo_ids = key
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        conn.execute('INSERT OR IGNORE INTO ocr_posts(channel,message_id,photo_ids) VALUES(?,?,?)',
-                     (channel, int(message_id), json.dumps(list(photo_ids), separators=(',', ':'))))
-        conn.commit()
-    finally:
-        conn.close()
-
-import scanner_stats
-
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -249,10 +225,6 @@ def init_db():
     c.execute('CREATE TABLE IF NOT EXISTS channels\n                 (id INTEGER PRIMARY KEY, name TEXT, platform TEXT)')
     c.execute("CREATE TABLE IF NOT EXISTS raffles\n                 (id INTEGER PRIMARY KEY,\n                  channel TEXT,\n                  site TEXT,\n                  raffle_url TEXT,\n                  raffle_id TEXT,\n                  first_seen TEXT,\n                  last_seen TEXT,\n                  message_count INTEGER DEFAULT 1,\n                  status TEXT DEFAULT 'active')")
     c.execute('CREATE TABLE IF NOT EXISTS telegram_channels\n                 (id INTEGER PRIMARY KEY,\n                  channel_username TEXT UNIQUE,\n                  streamer_name TEXT,\n                  site TEXT)')
-    c.execute('CREATE TABLE IF NOT EXISTS ocr_posts\n                 (channel TEXT NOT NULL, message_id INTEGER NOT NULL, photo_ids TEXT NOT NULL,\n                  PRIMARY KEY(channel,message_id,photo_ids))')
-    c.execute("CREATE INDEX IF NOT EXISTS betboom_wheel_history ON raffles(raffle_id COLLATE NOCASE, id DESC) WHERE site='betboom'")
-    raffle_delivery.init(conn)
-    scanner_stats.start(conn)
     c.execute('SELECT COUNT(*) FROM channels')
     if c.fetchone()[0] == 0:
         default_twitch = ['1centner1', 'autolafa', 'azrael_the_legend', 'bandurka', 'bib4ek', 'neclar1s1337']
@@ -325,7 +297,6 @@ def save_promo(code, channel, platform, timestamp):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute('INSERT INTO promos (code, channel, platform, timestamp) VALUES (?, ?, ?, ?)', (code, channel, platform, timestamp))
-    scanner_stats.record(conn, 'promo', platform)
     conn.commit()
     conn.close()
 
@@ -338,17 +309,83 @@ def extract_betboom_raffles(text):
         found.setdefault('betboom_' + code, 'https://betboom.ru/freestream/' + code)
     return list(found.items())
 
-def save_raffle(channel, site, raffle_url, raffle_id):
-    from contextlib import closing
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
-        db.execute('BEGIN IMMEDIATE')
-        if site != 'betboom':
-            parsed = next(raffle_delivery.links(raffle_url), None)
-            if not parsed:
-                return False
-            site, raffle_id, raffle_url = parsed
-        return raffle_delivery.reserve(db, channel, site, raffle_id, raffle_url)
+def save_betboom_raffle(channel, raffle_url, raffle_id):
+    """КД 30 минут от первого уведомления, отдельно для канала и колеса.
 
+    Повторы обновляют last_seen, но не first_seen, поэтому не продлевают КД.
+    BEGIN IMMEDIATE защищает от одновременных повторов из разных обработчиков.
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
+        row = conn.execute("SELECT id, first_seen, message_count FROM raffles WHERE channel=? AND site='betboom' AND raffle_id=? ORDER BY id DESC LIMIT 1", (channel, raffle_id)).fetchone()
+        notify = row is None
+        if row:
+            try:
+                first = time.mktime(time.strptime(row[1], '%Y-%m-%d %H:%M:%S'))
+                now = time.mktime(time.strptime(timestamp, '%Y-%m-%d %H:%M:%S'))
+                notify = now - first >= 30 * 60 or now < first
+            except (ValueError, TypeError, OverflowError):
+                notify = True
+        if notify:
+            conn.execute('INSERT INTO raffles (channel,site,raffle_url,raffle_id,first_seen,last_seen,message_count,status) VALUES (?,?,?,?,?,?,?,?)', (channel, 'betboom', raffle_url, raffle_id, timestamp, timestamp, 1, 'active'))
+        else:
+            conn.execute("UPDATE raffles SET last_seen=?, message_count=?, status='active' WHERE id=?", (timestamp, (row[2] or 0) + 1, row[0]))
+        conn.commit()
+        return notify
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+def save_raffle(channel, site, raffle_url, raffle_id):
+    """Сохраняет информацию о розыгрыше в БД.
+
+    Возвращает True если это новое упоминание розыгрыша (нужно отправить уведомление).
+
+    Логика:
+    - Первое упоминание: сохраняем, возвращаем True
+    - Повторное в течение 4 часов: увеличиваем счетчик, возвращаем False
+    - Повторное после 4+ часов: новый розыгрыш, возвращаем True
+
+    КД 4 часа работает отдельно для каждого сайта (channel + site + raffle_id).
+    Пример: del1ght может постить Caser и Upgrader розыгрыши независимо.
+    """
+    if site == 'betboom':
+        return save_betboom_raffle(channel, raffle_url, raffle_id)
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    c.execute('SELECT id, last_seen, message_count FROM raffles WHERE channel=? AND site=? AND raffle_id=? ORDER BY id DESC LIMIT 1', (channel, site, raffle_id))
+    existing = c.fetchone()
+    should_notify = False
+    if existing:
+        last_seen_str = existing[1]
+        message_count = existing[2]
+        try:
+            last_seen = time.mktime(time.strptime(last_seen_str, '%Y-%m-%d %H:%M:%S'))
+            current_time = time.mktime(time.strptime(timestamp, '%Y-%m-%d %H:%M:%S'))
+            hours_diff = (current_time - last_seen) / 3600
+            if hours_diff >= 4:
+                should_notify = True
+                c.execute('INSERT INTO raffles (channel, site, raffle_url, raffle_id, first_seen, last_seen, message_count, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (channel, site, raffle_url, raffle_id, timestamp, timestamp, 1, 'active'))
+            else:
+                c.execute("UPDATE raffles SET last_seen=?, message_count=?, status='active' WHERE id=?", (timestamp, message_count + 1, existing[0]))
+                should_notify = False
+        except:
+            c.execute("UPDATE raffles SET last_seen=?, status='active' WHERE id=?", (timestamp, existing[0]))
+            should_notify = False
+    else:
+        should_notify = True
+        c.execute('INSERT INTO raffles (channel, site, raffle_url, raffle_id, first_seen, last_seen, message_count, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (channel, site, raffle_url, raffle_id, timestamp, timestamp, 1, 'active'))
+    conn.commit()
+    conn.close()
+    return should_notify
+    conn.commit()
+    conn.close()
+    return should_notify
 
 def get_active_raffles(channel):
     """Получает активные розыгрыши для канала"""
@@ -569,11 +606,6 @@ def _extract_case_info(text, code):
                     link_end = min(link_end, pos)
             case_link = line[link_start:link_end].strip()
         break
-    case_name = case_name.strip(' —:-–')
-    if not re.fullmatch(r'[\w .«»\-]{2,55}', case_name) or re.search(r'https?://|подсказ|коммент', case_name, re.I):
-        case_name = ''
-    if case_link and not case_name:
-        case_name = case_label_for_link(case_link, {})
     return (case_name, case_link)
 CASE_URL_RE = re.compile('https?://(?:www\\.)?(?:jabka\\.to|magic-drop\\.win)/case/[^\\s)]+', re.IGNORECASE)
 
@@ -994,11 +1026,6 @@ class TwitchScanner(commands.Bot):
         super().__init__(token=TWITCH_TOKEN, prefix='!', initial_channels=[])
         self.msg_queue = msg_queue
         self.tg_client = None
-
-        async def send(body, token):
-            return await self.tg_client.send_message(TG_FORWARD_GROUP, body, parse_mode='html', link_preview=False)
-
-        self.outbox = raffle_delivery.Outbox(DB_PATH, send)
         self.all_channels = channels
         self.total_channels = len(channels)
         self.connected_count = 0
@@ -1035,6 +1062,9 @@ class TwitchScanner(commands.Bot):
         text = message.content
         channel = message.channel.name
         author = getattr(getattr(message, 'author', None), 'name', channel)
+        if getattr(self, 'referral_poller', None):
+            for target in __import__('referral_poller').extract_targets(text):
+                self.referral_poller.register_url(target.url, seeded=True)
         md_matches = [m.group().upper() for m in PROMO_PATTERN.finditer(text)]
         other_codes = []
         matches = md_matches + other_codes
@@ -1043,14 +1073,83 @@ class TwitchScanner(commands.Bot):
             self.msg_queue.put(
                 f'[TWITCH CANDIDATE REVIEW] channel={channel} author={author} '
                 f'reason=no_code_pattern_match text={preview}\n')
+        raffles_upgrader_matches = RAFFLES_UPGRADER_PATTERN.findall(text)
+        raffles_upgrader_username = RAFFLES_UPGRADER_USERNAME_PATTERN.findall(text)
+        raffles_caser_matches = RAFFLES_CASER_PATTERN.findall(text)
+        all_upgrader_raffles = list(raffles_upgrader_matches) + list(raffles_upgrader_username)
+        if not all_upgrader_raffles:
+            any_upgrader_r = ANY_UPGRADER_RAFFLE.findall(text)
+            any_upgrader_u = ANY_UPGRADER_RAFFLE_USERNAME.findall(text)
+            for link in any_upgrader_r:
+                if '/r/' in link:
+                    parts = link.split('/r/')
+                    if len(parts) > 1:
+                        code = parts[1].split('?')[0].split('&')[0].split('/')[0]
+                        if code and code.replace('_', '').replace('-', '').isalnum():
+                            all_upgrader_raffles.append(code)
+            for link in any_upgrader_u:
+                parts = link.split('/')
+                if len(parts) >= 4:
+                    username = parts[-1].split('?')[0].split('&')[0]
+                    if username and username.replace('_', '').replace('-', '').isalnum() and (len(username) >= 3):
+                        all_upgrader_raffles.append(username)
+        if not raffles_caser_matches:
+            any_caser = ANY_CASER_RAFFLE.findall(text)
+            for link in any_caser:
+                parts = link.split('/')
+                if len(parts) >= 4:
+                    code = parts[-1].split('?')[0].split('&')[0]
+                    if code and code.replace('_', '').replace('-', '').isalnum():
+                        raffles_caser_matches.append(code)
+        new_raffles = []
         if getattr(self, 'magic_giveaways', None):
             self.magic_giveaways.enqueue(text, 'TWITCH', channel)
         if getattr(self, 'dogdrop_giveaways', None):
             self.dogdrop_giveaways.enqueue(text, 'TWITCH', channel)
-        if TG_FORWARD_GROUP:
-            queued = self.outbox.raffles(text, 'TWITCH', channel, extract_betboom_raffles(text))
-            if queued and not self.outbox.persist:
-                await self.outbox.flush()
+        for raffle_code in all_upgrader_raffles:
+            raffle_url = None
+            for link in ANY_UPGRADER_RAFFLE.findall(text) + ANY_UPGRADER_RAFFLE_USERNAME.findall(text):
+                if raffle_code in link:
+                    raffle_url = link
+                    break
+            if not raffle_url:
+                if raffle_code.isupper() and len(raffle_code) <= 10:
+                    raffle_url = f'https://raffles.upgrader.best/r/{raffle_code}'
+                else:
+                    raffle_url = f'https://raffles.upgrader.best/{raffle_code}'
+            raffle_id = f'upgrader_{raffle_code}'
+            should_notify = save_raffle(channel, 'upgrader', raffle_url, raffle_id)
+            if should_notify:
+                new_raffles.append({'site': 'Upgrader', 'url': raffle_url})
+        for raffle_username in raffles_caser_matches:
+            raffle_url = None
+            for link in ANY_CASER_RAFFLE.findall(text):
+                if raffle_username in link:
+                    raffle_url = link
+                    break
+            if not raffle_url:
+                raffle_url = f'https://raffles.caser.one/{raffle_username}'
+            raffle_id = f'caser_{raffle_username}'
+            should_notify = save_raffle(channel, 'caser', raffle_url, raffle_id)
+            if should_notify:
+                new_raffles.append({'site': 'Caser', 'url': raffle_url})
+        for raffle_id, raffle_url in extract_betboom_raffles(text):
+            if save_raffle(channel, 'betboom', raffle_url, raffle_id):
+                new_raffles.append({'site': 'BetBoom', 'url': raffle_url})
+        if new_raffles:
+            timestamp = time.strftime('%H:%M:%S')
+            for raffle in new_raffles:
+                self.msg_queue.put(f"🎁 [TWITCH | {timestamp}] РОЗЫГРЫШ: {channel.upper()}\n🎯 Сайт: {raffle['site']}\n🔗 {raffle['url']}\n{'-' * 60}\n")
+                try:
+                    notification.notify(title=f"🎁 РОЗЫГРЫШ ({raffle['site']})!", message=f"Канал: {channel.upper()}\n{raffle['url']}", app_name='Promo Scanner', timeout=5)
+                except Exception:
+                    pass
+                if self.tg_client and TG_FORWARD_GROUP:
+                    try:
+                        tg_msg = f"🎁 **РОЗЫГРЫШ | {channel.upper()}**\n🎯 **{raffle['site']}**\n📺 https://twitch.tv/{channel}\n\n🔗 {raffle['url']}\n\n📝 Оригинал сообщения:\n```\n{text}\n```"
+                        await self.tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
+                    except Exception as e:
+                        self.msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ РОЗЫГРЫША]: {e}\n')
         if matches:
             decrypted_codes = {}
             for code in matches:
@@ -1101,25 +1200,17 @@ class TwitchScanner(commands.Bot):
                 self.msg_queue.put(f'[TWITCH PROMO] delivery_blocked channel={channel} reason={reason}\n')
                 return
             if self.tg_client and TG_FORWARD_GROUP:
+                codes_formatted = '\n'.join([f'🔑 `{c}`' for c in new_codes])
                 current_month = time.strftime('%Y-%m')
-                logs = f'https://lurkology.com/logs?c={channel}&u={author}&d={current_month}'
-                posts = []
-                for site, batch in feed.group_codes(new_codes, get_target_site):
-                    blocks = [feed.promo_block(c, *feed.magic_case(text, c, {}), decrypted_codes.get(c),
-                                               feed.code_terms(text, c)) if c.startswith('MD-')
-                              else feed.promo_block(c, resolved=decrypted_codes.get(c)) for c in batch]
-                    note = '🔓 Код расшифрован автоматически' if any(decrypted_codes.get(c,c)!=c for c in batch) else ''
-                    posts.append(feed.magic_post('TWITCH', channel, None, blocks, note, logs, site))
-                if self.outbox.persist:
-                    self.outbox.enqueue(posts)
-                    self.msg_queue.put(f'[TWITCH PROMO] queued channel={channel} fingerprints={fingerprints}\n')
-                    posts = []
+                site_header = ''
+                has_dast = any((len(c) == 9 and (not c.startswith('MD-')) for c in new_codes))
+                if has_dast:
+                    site_header = '🎯 **DAST.SKIN** (https://dast.skin)\n\n'
+                tg_msg = f'🎮 **TWITCH | {channel.upper()}**\n📺 https://twitch.tv/{channel}\n\n{site_header}{codes_formatted}{link_text}\n\n📝 Оригинал:\n```\n{text}\n```\n🔗 Логи: https://tv.supa.sh/logs?c={channel}&u={author}&d={current_month}'
                 retry_delay = 1
-                while posts:
+                while True:
                     try:
-                        while posts:
-                            result = await self.tg_client.send_message(TG_FORWARD_GROUP, posts[0], parse_mode='html', link_preview=False)
-                            posts.pop(0)
+                        result = await self.tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
                         self.msg_queue.put(
                             f'[TWITCH PROMO] delivered channel={channel} '
                             f'telegram_message_id={getattr(result, "id", "unknown")} '
@@ -1142,9 +1233,9 @@ class TwitchScanner(commands.Bot):
                 if decrypted != code:
                     SEEN_PROMOS.add(code)
 
-async def vk_scanner(msg_queue, tg_client, outbox):
+async def vk_scanner(msg_queue, tg_client):
     msg_queue.put('[VK] Инициализация сканера...\n')
-    async with aiohttp.ClientSession(trace_configs=[trace()]) as session:
+    async with aiohttp.ClientSession() as session:
         while True:
             vk_channels = get_channels('VK')
             if not vk_channels:
@@ -1197,13 +1288,8 @@ async def vk_scanner(msg_queue, tg_client, outbox):
                                         notify_promo('VK', channel, new_codes)
                                         if tg_client and TG_FORWARD_GROUP:
                                             try:
-                                                site = 'Jabka' if str(channel).strip().lower() == JABKA_VK_DOMAIN else 'MagicDrop'
-                                                blocks = []
-                                                for code in new_codes:
-                                                    name, url = (feed.magic_case(text, code, {}) if site == 'MagicDrop'
-                                                                 else resolve_case_for_code(text, code, {}, {}, []))
-                                                    blocks.append(feed.promo_block(code, name, url, terms=feed.code_terms(text, code)))
-                                                tg_msg = feed.magic_post('VK', channel, post_link, blocks, site=site)
+                                                codes_formatted = '\n'.join([f'🔑 `{c}`' for c in new_codes])
+                                                tg_msg = f'🔥 **VK | {channel.upper()}**\n🎯 Сайт: {target_site}\n\n{codes_formatted}\n\n🔗 Пост: {post_link}\n\n📝 Оригинал:\n```\n{text}\n```'
                                                 if photos:
                                                     try:
                                                         import io
@@ -1213,63 +1299,54 @@ async def vk_scanner(msg_queue, tg_client, outbox):
                                                                 photo_data = await photo_resp.read()
                                                                 photo_bytes = io.BytesIO(photo_data)
                                                                 photo_bytes.name = 'photo.jpg'
-                                                                await tg_client.send_file(TG_FORWARD_GROUP, file=photo_bytes, caption=tg_msg, parse_mode="html", force_document=False, attributes=[])
+                                                                await tg_client.send_file(TG_FORWARD_GROUP, file=photo_bytes, caption=tg_msg, force_document=False, attributes=[])
                                                             else:
-                                                                outbox.enqueue([tg_msg])
+                                                                await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
                                                     except Exception as e:
                                                         msg_queue.put(f'[VK ФОТО ОШИБКА]: {e}\n')
-                                                        outbox.enqueue([tg_msg])
+                                                        await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
                                                 else:
-                                                    outbox.enqueue([tg_msg])
+                                                    await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
                                             except Exception as e:
                                                 msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ VK]: {e}\n')
                 except Exception as e:
                     pass
-            await asyncio.sleep(8 * traffic.factor)
+            await asyncio.sleep(3)
 
 async def start_scanners(msg_queue, runtime=None):
     timing_log = setup_timing_log(os.path.join(APP_DIR, 'telegram_timing.log'))
     twitch_bot = TwitchScanner(msg_queue)
-    tg_client = TimedTelegramClient(StringSession(os.environ['TG_STRING_SESSION']), TG_API_ID, TG_API_HASH, connection=MeteredConnection, timeout=8, request_retries=3, connection_retries=2, retry_delay=1, catch_up=True)
+    tg_client = TimedTelegramClient(StringSession(os.environ['TG_STRING_SESSION']), TG_API_ID, TG_API_HASH, timeout=8, request_retries=3, connection_retries=2, retry_delay=1, catch_up=True)
     if runtime is not None:
         runtime['scanner_telegram_client'] = tg_client
     twitch_bot.tg_client = tg_client
     comments_client = tg_client
     chat_resolver = ChatResolver()
     from promo_ocr import PhotoPromos
-    photo_promos = PhotoPromos(tg_client, TG_FORWARD_GROUP, SEEN_PROMOS, save_promo, msg_queue.status,
-                               worker=runtime.get('ocr_worker') if runtime is not None else None,
-                               seen_posts=SEEN_OCR_POSTS, save_post=save_ocr_post)
+    photo_promos = PhotoPromos(tg_client, TG_FORWARD_GROUP, SEEN_PROMOS, save_promo, msg_queue.status)
     from magic_giveaways import GiveawayQueue
     magic_giveaways = GiveawayQueue(DB_PATH)
     twitch_bot.magic_giveaways = magic_giveaways
-    from dogdrop_giveaways import GiveawayQueue as DogdropGiveawayQueue, telegram_buttons
+    from dogdrop_giveaways import GiveawayQueue as DogdropGiveawayQueue
     dogdrop_giveaways = DogdropGiveawayQueue(DB_PATH)
     twitch_bot.dogdrop_giveaways = dogdrop_giveaways
+    from referral_poller import ReferralPoller, extract_targets
+    referral_poller = ReferralPoller(DB_PATH, tg_client, TG_FORWARD_GROUP, msg_queue)
+    twitch_bot.referral_poller = referral_poller
+    referral_poller.initialize()
+
+    def register_referral_urls(value):
+        for target in extract_targets(value or ''):
+            referral_poller.register_url(target.url, seeded=True)
     async def save_giveaways():
         if runtime is not None:
             await runtime['scanner_checkpoint'].save(runtime['scanner_store'])
-
-    async def send_queued(body, token):
-        await raffle_delivery.telegram_send(tg_client, TG_FORWARD_GROUP, body, token)
-
-    outbox = raffle_delivery.Outbox(DB_PATH, send_queued, save_giveaways, msg_queue.status)
-    twitch_bot.outbox = outbox
-
-    index = SourceIndex(runtime['scanner_store'].db, lambda: get_channels('TELEGRAM'),
-                        telegram_channel_keys) if runtime is not None else None
-
-    def source_keys():
-        if index:
-            return index.current()
-        return {key for name in get_channels('TELEGRAM') for key in telegram_channel_keys(name)}
 
     @tg_client.on(events.NewMessage(incoming=True, outgoing=True))
     async def tg_handler(event):
         received_at = time.monotonic()
         age = event_age(event.message)
         chat = await chat_resolver.resolve(event)
-        resolved_at = time.monotonic()
         if not chat:
             return
         chat_id = str(event.chat_id)
@@ -1277,7 +1354,9 @@ async def start_scanners(msg_queue, runtime=None):
             msg_queue.put('[TELEGRAM] Новый комментарий - проверяю подсказку\n')
         chat_username = getattr(chat, 'username', None)
         chat_title = getattr(chat, 'title', None)
-        configured_keys = source_keys()
+        configured_keys = set()
+        for configured in get_channels('TELEGRAM'):
+            configured_keys.update(telegram_channel_keys(configured))
         event_keys = set(telegram_channel_keys(chat_id))
         event_keys.update(telegram_channel_keys(chat_username))
         event_keys.update(telegram_channel_keys(chat_title))
@@ -1300,20 +1379,33 @@ async def start_scanners(msg_queue, runtime=None):
                     SEEN_PROMOS.add(code)
                 chat_ts = time.strftime('%H:%M:%S')
                 chat_name = chat_title or chat_username or str(event.chat_id)
+                author = getattr(event.message, 'post_author', None) or ''
                 for code in decrypted:
                     save_promo(code, chat_name, 'TELEGRAM', chat_ts)
                     msg_queue.put(f'🔥 [TELEGRAM | {chat_ts}] ЧАТ: {chat_name.upper()}\n💬 Код: {code}\n' + '-' * 60 + '\n')
                 notify_promo('TELEGRAM', chat_name, decrypted)
                 if TG_FORWARD_GROUP:
                     try:
-                        blocks = [feed.promo_block(dec, *_extract_case_info(chat_links_src, orig))
-                                  for orig, dec in zip(chat_codes, decrypted)]
-                        origin = feed.telegram_link(chat_username, event.chat_id, msg_id)
-                        note = '🔓 Код расшифрован автоматически' if decrypted != chat_codes else ''
-                        if any('*' in c or '?' in c for c in decrypted):
-                            note = feed.hint_note(chat_text)
-                        chat_msg = feed.magic_post('TELEGRAM', chat_name, origin, blocks, note, site='Jabka')
-                        outbox.enqueue([chat_msg])
+                        codes_lines = []
+                        for orig, dec in zip(chat_codes, decrypted):
+                            case_name, case_link = _extract_case_info(chat_links_src, orig)
+                            if orig != dec:
+                                line_text = f'🔑 {orig} → {dec}'
+                            else:
+                                line_text = f'🔑 {dec}'
+                            if case_name:
+                                line_text += f' - {case_name}'
+                            if case_link:
+                                line_text += f' ({case_link})'
+                            codes_lines.append(line_text)
+                        codes_block = '\n'.join(codes_lines)
+                        if chat_username:
+                            link_line = f'📢 https://t.me/{chat_username}/{msg_id}\n\n'
+                        else:
+                            link_line = '\n'
+                        author_line = f'👤 {author}\n\n' if author else ''
+                        chat_msg = f'✈️ **TELEGRAM | {chat_name.upper()}**\n{link_line}{author_line}{codes_block}\n\n📝 Оригинал:\n```\n{chat_text}\n```'
+                        await tg_client.send_message(TG_FORWARD_GROUP, chat_msg, link_preview=False)
                     except Exception as e:
                         msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ ЧАТА]: {e}\n')
             return
@@ -1321,21 +1413,90 @@ async def start_scanners(msg_queue, runtime=None):
             timing_log.info('RECEIVE chat=%s post=%s kind=%s age=%s lookup=%.3fs', event.chat_id, event.message.id, 'edit' if getattr(event.message, 'edit_date', None) else 'new', round(age, 3) if age is not None else 'unknown', time.monotonic() - received_at)
             text = telegram_message_text(event.message)
             post_id = event.message.id
-            origin = feed.telegram_link(chat_username, event.chat_id, post_id)
             link_src, link_labels = inline_entity_links(event.message)
-            if photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels):
-                logging.getLogger('promo-ocr').info(
-                    'Photo OCR received chat=%s post=%s age=%s lookup=%.3fs',
-                    event.chat_id, post_id, round(age, 3) if age is not None else 'unknown',
-                    time.monotonic() - received_at)
-            magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
-            dogdrop_giveaways.enqueue(text + ' ' + link_src + ' ' + telegram_buttons(event.message), 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
-            raffle_text = text + ' ' + link_src + ' ' + telegram_buttons(event.message)
-            if TG_FORWARD_GROUP and outbox.raffles(
-                    raffle_text, 'TELEGRAM', chat_username or chat_title or str(chat_id),
-                    extract_betboom_raffles(raffle_text), origin):
-                timing_log.info('DETECT raffle chat=%s post=%s elapsed=%.3fs',
-                                event.chat_id, post_id, time.monotonic() - received_at)
+            register_referral_urls(text + ' ' + link_src)
+            photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels)
+            magic_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id)
+            dogdrop_giveaways.enqueue(text + ' ' + link_src, 'TELEGRAM', chat_username or chat_title or chat_id)
+            raffles_upgrader_matches = RAFFLES_UPGRADER_PATTERN.findall(text)
+            raffles_upgrader_username = RAFFLES_UPGRADER_USERNAME_PATTERN.findall(text)
+            raffles_caser_matches = RAFFLES_CASER_PATTERN.findall(text)
+            raffles_upgrader_matches_hidden = RAFFLES_UPGRADER_PATTERN.findall(link_src)
+            raffles_upgrader_username_hidden = RAFFLES_UPGRADER_USERNAME_PATTERN.findall(link_src)
+            raffles_caser_matches_hidden = RAFFLES_CASER_PATTERN.findall(link_src)
+            all_upgrader_raffles_tg = list(set(raffles_upgrader_matches + raffles_upgrader_username + raffles_upgrader_matches_hidden + raffles_upgrader_username_hidden))
+            if not all_upgrader_raffles_tg:
+                any_upgrader_r = ANY_UPGRADER_RAFFLE.findall(text + ' ' + link_src)
+                any_upgrader_u = ANY_UPGRADER_RAFFLE_USERNAME.findall(text + ' ' + link_src)
+                for link in any_upgrader_r:
+                    if '/r/' in link:
+                        parts = link.split('/r/')
+                        if len(parts) > 1:
+                            code = parts[1].split('?')[0].split('&')[0].split('/')[0]
+                            if code and code.replace('_', '').replace('-', '').isalnum():
+                                all_upgrader_raffles_tg.append(code)
+                for link in any_upgrader_u:
+                    parts = link.split('/')
+                    if len(parts) >= 4:
+                        username = parts[-1].split('?')[0].split('&')[0]
+                        if username and username.replace('_', '').replace('-', '').isalnum() and (len(username) >= 3):
+                            all_upgrader_raffles_tg.append(username)
+            all_caser_raffles_tg = list(set(raffles_caser_matches + raffles_caser_matches_hidden))
+            if not all_caser_raffles_tg:
+                any_caser = ANY_CASER_RAFFLE.findall(text + ' ' + link_src)
+                for link in any_caser:
+                    parts = link.split('/')
+                    if len(parts) >= 4:
+                        code = parts[-1].split('?')[0].split('&')[0]
+                        if code and code.replace('_', '').replace('-', '').isalnum():
+                            all_caser_raffles_tg.append(code)
+            new_raffles_tg = []
+            channel_name = chat_username or chat_title or str(chat_id)
+            for raffle_code in all_upgrader_raffles_tg:
+                raffle_url = None
+                for link in ANY_UPGRADER_RAFFLE.findall(text + ' ' + link_src) + ANY_UPGRADER_RAFFLE_USERNAME.findall(text + ' ' + link_src):
+                    if raffle_code in link:
+                        raffle_url = link
+                        break
+                if not raffle_url:
+                    if raffle_code.isupper() and len(raffle_code) <= 10:
+                        raffle_url = f'https://raffles.upgrader.best/r/{raffle_code}'
+                    else:
+                        raffle_url = f'https://raffles.upgrader.best/{raffle_code}'
+                raffle_id = f'upgrader_{raffle_code}'
+                should_notify = save_raffle(channel_name, 'upgrader', raffle_url, raffle_id)
+                if should_notify:
+                    new_raffles_tg.append({'site': 'Upgrader', 'url': raffle_url})
+            for raffle_username in all_caser_raffles_tg:
+                raffle_url = None
+                for link in ANY_CASER_RAFFLE.findall(text + ' ' + link_src):
+                    if raffle_username in link:
+                        raffle_url = link
+                        break
+                if not raffle_url:
+                    raffle_url = f'https://raffles.caser.one/{raffle_username}'
+                raffle_id = f'caser_{raffle_username}'
+                should_notify = save_raffle(channel_name, 'caser', raffle_url, raffle_id)
+                if should_notify:
+                    new_raffles_tg.append({'site': 'Caser', 'url': raffle_url})
+            for raffle_id, raffle_url in extract_betboom_raffles(text + ' ' + link_src):
+                if save_raffle(channel_name, 'betboom', raffle_url, raffle_id):
+                    new_raffles_tg.append({'site': 'BetBoom', 'url': raffle_url})
+            if new_raffles_tg:
+                timing_log.info('DETECT raffle chat=%s post=%s elapsed=%.3fs', event.chat_id, post_id, time.monotonic() - received_at)
+                timestamp = time.strftime('%H:%M:%S')
+                for raffle in new_raffles_tg:
+                    msg_queue.put(f"🎁 [TELEGRAM | {timestamp}] РОЗЫГРЫШ: {channel_name.upper()}\n🎯 Сайт: {raffle['site']}\n🔗 {raffle['url']}\n{'-' * 60}\n")
+                    try:
+                        notification.notify(title=f"🎁 РОЗЫГРЫШ ({raffle['site']})!", message=f"TG: {channel_name.upper()}\n{raffle['url']}", app_name='Promo Scanner', timeout=5)
+                    except Exception:
+                        pass
+                    if TG_FORWARD_GROUP:
+                        try:
+                            tg_msg = f"🎁 **РОЗЫГРЫШ | TELEGRAM**\n📱 Канал: {channel_name}\n🎯 **{raffle['site']}**\n\n🔗 {raffle['url']}\n\n📝 Оригинал сообщения:\n```\n{text}\n```"
+                            await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
+                        except Exception as e:
+                            msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ РОЗЫГРЫША TG]: {e}\n')
             md_matches = [m.group().upper() for m in PROMO_PATTERN.finditer(text)]
             if is_jabka_source(chat_username, event.chat_id):
                 other_codes = [c for c in extract_promo_codes(text) if not c.startswith('MD-')]
@@ -1350,12 +1511,6 @@ async def start_scanners(msg_queue, runtime=None):
                     ordered_matches.append(code)
             matches = ordered_matches
             if matches:
-                logging.getLogger('promo.timing').info(
-                    'TG promo source=%s post=%s via=%s age=%s lookup=%.3fs parse=%.3fs edited=%s',
-                    chat_username or chat_id, post_id,
-                    'backup' if getattr(event,'from_history',False) else 'push',
-                    round(age,3) if age is not None else None, resolved_at-received_at,
-                    time.monotonic()-resolved_at, bool(getattr(event.message,'edit_date',None)))
                 decrypted_codes = {}
                 for code in matches:
                     if '*' in code or '?' in code:
@@ -1388,13 +1543,6 @@ async def start_scanners(msg_queue, runtime=None):
 
                 def _case_for(c):
                     """(название, чистая ссылка) кейса для кода - жабки или MD."""
-                    if c.startswith('MD-'):
-                        title, url = feed.magic_case(link_src or text, c, link_labels)
-                        if not url and len(md_matches) == 1:
-                            url = code_to_link.get(c)
-                        if url:
-                            return feed.magic_label(url, title or link_labels.get(url)), url.split('?')[0]
-                        return title, None
                     raw_link = code_to_link.get(c)
                     if raw_link and link_labels.get(raw_link):
                         return (case_label_for_link(raw_link, link_labels), raw_link.split('?')[0])
@@ -1416,7 +1564,7 @@ async def start_scanners(msg_queue, runtime=None):
                     if code in decrypted_codes and decrypted_codes[code] != code:
                         code_display = f'{code} → {decrypted_codes[code]}'
                     elif code in unresolved:
-                        code_display = f'{code} ({feed.hint(text)})'
+                        code_display = f'{code} (подсказка в комментариях)'
                     case_name, clean_link = _case_for(code)
                     if case_name:
                         code_display = f'{code_display} - {case_name}'
@@ -1433,31 +1581,36 @@ async def start_scanners(msg_queue, runtime=None):
                     try:
                         forward_target = str(TG_FORWARD_GROUP).replace('@', '').lower()
                         if str(chat_id) != forward_target and str(chat_id).replace('-100', '') != forward_target:
-                            ordered = [c for c in matches if c in new_codes or c in unresolved]
-                            def site_for(c):
-                                return 'MAGIC DROP' if c.startswith('MD-') else 'JABKA'
-
-                            for site, batch in feed.group_codes(ordered, site_for):
-                                blocks = [feed.promo_block(c, *_case_for(c), decrypted_codes.get(c),
-                                                           feed.code_terms(text,c)) for c in batch]
-                                note = feed.hint_note(text) if any(c in unresolved for c in batch) else ''
-                                if any(decrypted_codes.get(c,c)!=c for c in batch):
-                                    note = (note + '\n🔓 Код расшифрован автоматически').strip()
-                                tg_msg = feed.magic_post('TELEGRAM', display_name, origin, blocks, note, site=site)
-                                outbox.enqueue([tg_msg])
-                                logging.getLogger('promo.timing').info(
-                                    'TG promo queued post=%s elapsed=%.3fs', post_id, time.monotonic()-received_at)
+                            codes_formatted_list = []
+                            for c in new_codes + unresolved:
+                                code_line = f'🔑 `{c}`'
+                                if c in decrypted_codes and decrypted_codes[c] != c:
+                                    code_line += f' → `{decrypted_codes[c]}`'
+                                elif c in unresolved:
+                                    code_line += ' (подсказка в комментариях)'
+                                case_name, clean_link = _case_for(c)
+                                if case_name:
+                                    code_line += f' - [{case_name}]({clean_link})' if clean_link else f' - {case_name}'
+                                codes_formatted_list.append(code_line)
+                            codes_formatted = '\n'.join(codes_formatted_list)
+                            tg_link_str = f'📢 https://t.me/{chat_username}\n\n' if chat_username else '\n'
+                            show_link_text = link_text if not code_to_link else ''
+                            tg_msg = f'✈️ **TELEGRAM | {display_name.upper()}**\n{tg_link_str}{codes_formatted}{show_link_text}\n\n📝 Оригинал:\n```\n{text}\n```'
+                            await tg_client.send_message(TG_FORWARD_GROUP, tg_msg, link_preview=False)
                             if unresolved and comments_client is not None:
 
                                 async def _send_resolved(resolved, votes_count):
                                     """Досыл расшифрованных кодов после подсказки из комментариев."""
-                                    solutions = dict(resolved)
-                                    for site, batch in feed.group_codes(solutions, site_for):
-                                        blocks = [feed.promo_block(solutions[c], *_case_for(c),
-                                                                   terms=feed.code_terms(text,c)) for c in batch]
-                                        post = feed.magic_post('TELEGRAM', display_name, origin, blocks,
-                                                               '💬 Подсказка из комментариев', site=site, solved=True)
-                                        outbox.enqueue([post])
+                                    lines = ['🔓 **Расшифровка из комментариев**', '']
+                                    for old_code, new_code in resolved:
+                                        line = f'🔑 `{old_code}` → `{new_code}`'
+                                        name, link = _case_for(old_code)
+                                        if name:
+                                            line += f' - [{name}]({link})' if link else f' - {name}'
+                                        lines.append(line)
+                                    lines.append('')
+                                    lines.append(f'📢 Пост: https://t.me/{chat_username}/{post_id}' if chat_username else '')
+                                    await tg_client.send_message(TG_FORWARD_GROUP, '\n'.join(lines), link_preview=False)
                                     done_ts = time.strftime('%H:%M:%S')
                                     for old_code, new_code in resolved:
                                         SEEN_PROMOS.add(old_code)
@@ -1469,82 +1622,10 @@ async def start_scanners(msg_queue, runtime=None):
                         msg_queue.put(f'[ОШИБКА ПЕРЕСЫЛКИ]: {e}\n')
     tg_client.add_event_handler(tg_handler, events.MessageEdited())
 
-    async def backfill_telegram(start_ts, end_ts):
-        """Replay matching promo and giveaway posts from a bounded outage window."""
-        from datetime import datetime, timezone
-        from types import SimpleNamespace
-        sources = get_channels('TELEGRAM')
-        entities = {}
-        cached = list(chat_resolver.cache.values())
-        for source in sources:
-            matches = [chat for chat in cached if set(telegram_channel_keys(source)).intersection(
-                telegram_channel_keys(getattr(chat, 'username', ''))) or
-                set(telegram_channel_keys(source)).intersection(
-                    telegram_channel_keys('-100' + str(getattr(chat, 'id', ''))))]
-            entity = matches[0] if matches else None
-            try:
-                if entity is None:
-                    lookup = int(source) if re.fullmatch(r'-100\d+', str(source)) else source
-                    entity = await tg_client.get_entity(lookup)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logging.getLogger('telegram.backfill').warning(
-                    'Source lookup failed source=%s reason=%s', source, type(exc).__name__)
-                continue
-            entities[getattr(entity, 'id', source)] = entity
-
-        total = len(entities)
-        scanned = candidates = queued = 0
-        log = logging.getLogger('telegram.backfill')
-        end_dt = datetime.fromtimestamp(end_ts, timezone.utc)
-        for entity in entities.values():
-            scanned += 1
-            try:
-                page = []
-                async for message in tg_client.iter_messages(entity, offset_date=end_dt):
-                    stamp = getattr(message, 'date', None)
-                    if stamp is None or stamp.timestamp() < start_ts:
-                        break
-                    if stamp.timestamp() <= end_ts:
-                        page.append(message)
-                for message in reversed(page):
-                    text = telegram_message_text(message) + ' ' + telegram_buttons(message)
-                    relevant = bool(PROMO_PATTERN.search(text) or
-                        magic_giveaways.extract(text) or dogdrop_giveaways.extract(text) or
-                        dogdrop_giveaways.extract_skins(text) or
-                        raffle_delivery.links(text) or extract_betboom_raffles(text))
-                    username = getattr(entity, 'username', None)
-                    ocr_photo = bool(username and username.lower() in {
-                        'bandurka34', 'magicproverka', 'team1uke', 'plusvibeee'
-                    } and photo_promos.enqueue(message, message.chat_id, username,
-                                                getattr(entity, 'title', username), recovery=True))
-                    if not relevant and not ocr_photo:
-                        continue
-                    candidates += 1
-                    before = len(SEEN_PROMOS)
-                    await tg_handler(SimpleNamespace(chat=entity, chat_id=message.chat_id,
-                                                     message=message, from_history=True))
-                    queued += max(0, len(SEEN_PROMOS) - before)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning('Source replay failed source=%s reason=%s',
-                            getattr(entity, 'username', getattr(entity, 'id', 'unknown')),
-                            type(exc).__name__)
-            if scanned % 50 == 0:
-                log.info('Replay progress sources=%s/%s candidates=%s codes=%s',
-                         scanned, total, candidates, queued)
-        result = {'sources': total, 'scanned': scanned, 'candidates': candidates,
-                  'codes': queued, 'start': start_ts, 'end': end_ts}
-        log.info('Replay complete sources=%s candidates=%s codes=%s', total, candidates, queued)
-        return result
-
-    if runtime is not None:
-        runtime['telegram_backfill'] = backfill_telegram
-
     def ocr_source_enabled(entity):
-        keys = source_keys()
+        keys = set()
+        for source in get_channels('TELEGRAM'):
+            keys.update(telegram_channel_keys(source))
         return bool(keys.intersection(telegram_channel_keys(getattr(entity, 'username', ''))) or
                     keys.intersection(telegram_channel_keys('-100' + str(entity.id))))
 
@@ -1553,43 +1634,7 @@ async def start_scanners(msg_queue, runtime=None):
             await asyncio.sleep(1)
         await photo_promos.recover(ocr_source_enabled)
 
-    tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(supervise_platform('TWITCH', lambda: run_twitch_reader(twitch_bot), msg_queue)), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(supervise_platform('VK', lambda: vk_scanner(msg_queue, tg_client, outbox), msg_queue))]
-    tasks.append(asyncio.create_task(monitor_loop(), name='scanner-loop-monitor'))
-    tasks.append(asyncio.create_task(priority_history(
-        tg_client, chat_resolver, ocr_source_enabled, tg_handler,
-        lambda m: PROMO_PATTERN.search(telegram_message_text(m)), msg_queue.status),
-        name='priority-telegram-history'))
-    tasks.append(asyncio.create_task(outbox.run(), name='group-outbox'))
-    if runtime is not None and runtime.get('session') is not None:
-        import kick_reader
-
-        def kick_links(text):
-            channel = kick_reader.NAME
-            added = 0
-            if 'magic-drop.win' in text.lower():
-                added += magic_giveaways.enqueue(text, 'KICK', channel)
-            added += dogdrop_giveaways.enqueue(text, 'KICK', channel)
-            return added + outbox.raffles(text, 'KICK', channel, extract_betboom_raffles(text))
-
-        tasks.append(asyncio.create_task(
-            kick_reader.run(runtime['session'], msg_queue.status, kick_links), name='kick-chat'))
-
-        async def send_group_notification(message):
-            await tg_client.send_message(TG_FORWARD_GROUP, message, parse_mode='html', link_preview=False)
-
-        from youtube_monitor import Monitor
-        youtube = Monitor(runtime['scanner_store'].db, runtime['session'], send_group_notification,
-                          save_giveaways, msg_queue.status, outbox=outbox)
-        tasks.append(asyncio.create_task(youtube.run(), name='youtube-raffles'))
-
-        raffle_monitor = CS2GoldRaffleMonitor(
-            DB_PATH,
-            lambda raffle_id: fetch_cs2gold_raffle(runtime['session'], raffle_id),
-            send_group_notification,
-            persist_state=save_giveaways,
-        )
-        tasks.append(asyncio.create_task(
-            raffle_monitor.run(), name='cs2gold-raffle-monitor'))
+    tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(referral_poller.run()), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(supervise_platform('TWITCH', lambda: run_twitch_reader(twitch_bot), msg_queue)), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(supervise_platform('VK', lambda: vk_scanner(msg_queue, tg_client), msg_queue))]
     try:
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:
