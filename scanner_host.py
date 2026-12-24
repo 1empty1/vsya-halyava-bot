@@ -66,6 +66,14 @@ async def start(app):
         log.info('Archived %s duplicate source rows', removed)
     app['scanner_store'] = store
     app['scanner_checkpoint'] = checkpoint
+    save_requested = asyncio.Event()
+    app['scanner_save_requested'] = save_requested
+
+    def request_scanner_save():
+        """Request a checkpoint without blocking the scanner event loop."""
+        save_requested.set()
+
+    app['request_scanner_save'] = request_scanner_save
     status = {'enabled': True, 'telegram': 'starting', 'twitch': 'starting', 'vk': 'starting',
               'twitch_total': len(scanner.get_channels('TWITCH')),
               'telegram_total': len(scanner.get_channels('TELEGRAM')),
@@ -87,6 +95,11 @@ async def start(app):
     async def persist():
         while True:
             try:
+                try:
+                    await asyncio.wait_for(save_requested.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    pass
+                save_requested.clear()
                 await checkpoint.save(store)
                 status['checkpoint_at'] = int(time.time())
                 status['storage_ok'] = True

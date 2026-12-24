@@ -87,12 +87,13 @@ def put(db, body, site=None, code=None):
                (secrets.randbits(63) or 1, body, site, code))
 
 
-async def telegram_send(client, destination, body, token):
+async def telegram_send(client, destination, body, token, peer=None):
     from telethon.extensions.html import parse
     from telethon.errors import RandomIdDuplicateError
     from telethon.tl.functions.messages import SendMessageRequest
     text, entities = parse(body)
-    peer = await client.get_input_entity(destination)
+    if peer is None:
+        peer = await client.get_input_entity(destination)
     try:
         await client(SendMessageRequest(peer=peer, message=text, entities=entities,
                                         random_id=token, no_webpage=True))

@@ -1260,8 +1260,15 @@ async def start_scanners(msg_queue, runtime=None):
             referral_poller.register_url(target.url, seeded=True)
 
     async def save_giveaways():
-        if runtime is not None:
-            await runtime['scanner_checkpoint'].save(runtime['scanner_store'])
+        if runtime is None:
+            return
+        request_save = runtime.get('request_scanner_save')
+        if request_save is not None:
+            # scanner_host coalesces this into one background checkpoint.
+            request_save()
+            return
+        # Compatibility fallback for tests and non-host runtimes.
+        await runtime['scanner_checkpoint'].save(runtime['scanner_store'])
 
     group_only_categories = {'betboom', 'upgrader', 'caser'}
 
@@ -1283,8 +1290,17 @@ async def start_scanners(msg_queue, runtime=None):
     referral_poller.group_enabled = group_enabled
     referral_poller.personal_enqueue = personal_enqueue
 
+    forward_peer = None
+
     async def send_queued(body, token):
-        await raffle_delivery.telegram_send(tg_client, TG_FORWARD_GROUP, body, token)
+        nonlocal forward_peer
+        if forward_peer is None:
+            forward_peer = await tg_client.get_input_entity(TG_FORWARD_GROUP)
+        try:
+            await raffle_delivery.telegram_send(tg_client, TG_FORWARD_GROUP, body, token, forward_peer)
+        except Exception:
+            forward_peer = None
+            raise
 
     outbox = raffle_delivery.Outbox(DB_PATH, send_queued, save_giveaways, msg_queue.status,
                                     group_enabled=group_enabled, personal_enqueue=personal_enqueue)

@@ -57,6 +57,7 @@ def telegram_buttons(message):
 class GiveawayQueue:
     def __init__(self, path):
         self.path = path
+        self.wake = asyncio.Event()
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS dogdrop_giveaways(
                 id TEXT PRIMARY KEY,url TEXT NOT NULL,message TEXT NOT NULL,
@@ -80,6 +81,8 @@ class GiveawayQueue:
                 ).rowcount
                 added += inserted
                 record(db, 'raffle' if inserted else 'repeat', site.lower())
+        if added:
+            self.wake.set()
         return added
 
     async def deliver_one(self, send, save):
@@ -98,21 +101,32 @@ class GiveawayQueue:
 
     async def run(self, client, destination, save):
         from telethon.tl.functions.messages import SendMessageRequest
+        peer = None
 
         async def send(message, random_id):
+            nonlocal peer
             from feed import parse_queue
             message, entities = parse_queue(message)
-            peer = await client.get_input_entity(destination)
-            await client(SendMessageRequest(
-                peer=peer, message=message, entities=entities, random_id=random_id, no_webpage=True,
-            ))
+            if peer is None:
+                peer = await client.get_input_entity(destination)
+            try:
+                await client(SendMessageRequest(
+                    peer=peer, message=message, entities=entities, random_id=random_id, no_webpage=True,
+                ))
+            except Exception:
+                peer = None
+                raise
 
         while True:
+            self.wake.clear()
             try:
                 if destination and client.is_connected():
                     if await self.deliver_one(send, save):
                         continue
-                await asyncio.sleep(1)
+                try:
+                    await asyncio.wait_for(self.wake.wait(), timeout=1)
+                except asyncio.TimeoutError:
+                    pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
