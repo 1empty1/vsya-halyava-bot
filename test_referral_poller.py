@@ -92,6 +92,25 @@ class ReferralPollerTests(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT published FROM referral_seen").fetchone()[0], 1)
         conn.close()
 
+    def test_process_results_records_discoveries_and_target_state(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        target = Target("upgrader", "profile", "creator",
+                        "https://raffles.upgrader.vip/creator", slug="creator")
+        poller.register_url(target.url, seeded=False)
+        row = (1, target.site, target.kind, target.key, target.url,
+               target.slug, target.code, 0)
+        item = {"code": "ABC123", "status": "active", "title": "Knife",
+                "host": {"page": "creator"}}
+
+        events = poller._process_results([(row, (target, [("creator", item)], False, None))])
+
+        self.assertEqual([event["code"] for event in events], ["ABC123"])
+        conn = sqlite3.connect(self.path)
+        self.assertEqual(conn.execute("SELECT fail_count FROM referral_targets WHERE target_key='creator'").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM referral_targets WHERE target_key='creator'").fetchone()[0], 1)
+        conn.close()
+
     def test_disabled_site_uses_personal_callback(self):
         personal = []
         poller = ReferralPoller(self.path, AsyncMock(), -100, group_enabled=lambda site: False,

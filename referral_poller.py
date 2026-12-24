@@ -246,6 +246,21 @@ class ReferralPoller:
         root = ET.fromstring(xml_body)
         return [node.text.strip() for node in root.iter() if node.tag.rsplit("}", 1)[-1] == "loc" and node.text and node.text.strip()]
 
+    def _store_sitemap(self, body):
+        targets = []
+        for value in self.extract_sitemap_urls(body):
+            target = parse_target_url(value)
+            if target and target.site == "upgrader":
+                targets.append(target)
+        conn = self._connect()
+        try:
+            for target in targets:
+                self._insert_target(conn, target, seeded=True)
+            conn.commit()
+        finally:
+            conn.close()
+        return targets
+
     async def refresh_sitemap(self, session):
         """Discover profiles and raffle pages listed by Upgrader's sitemap."""
         now = time.monotonic()
@@ -256,18 +271,7 @@ class ReferralPoller:
             async with session.get(self.sitemap_url, headers={"Accept": "application/xml,text/xml,*/*", "User-Agent": "Mozilla/5.0"}) as response:
                 response.raise_for_status()
                 body = await response.read()
-            targets = []
-            for value in self.extract_sitemap_urls(body):
-                target = parse_target_url(value)
-                if target and target.site == "upgrader":
-                    targets.append(target)
-            conn = self._connect()
-            try:
-                for target in targets:
-                    self._insert_target(conn, target, seeded=True)
-                conn.commit()
-            finally:
-                conn.close()
+            targets = await asyncio.to_thread(self._store_sitemap, body)
             log.info("Upgrader sitemap refreshed urls=%s profiles=%s raffles=%s", len(targets),
                      sum(t.kind == "profile" for t in targets), sum(t.kind == "raffle" for t in targets))
             return len(targets)
@@ -425,24 +429,11 @@ class ReferralPoller:
                     private_text, {event['site']},
                     f"referral:{event['site']}:{event['code']}:{event['url']}",
                 )
-            self._mark_published(event["seen_id"])
+            await asyncio.to_thread(self._mark_published, event["seen_id"])
 
-    async def poll_once(self):
-        conn = self._connect()
-        try:
-            rows = conn.execute("SELECT id,site,kind,target_key,target_url,slug,code,seeded FROM referral_targets WHERE enabled=1 ORDER BY id").fetchall()
-        finally:
-            conn.close()
-        if not rows:
-            return 0
-        sem = asyncio.Semaphore(self.concurrency)
-        async with aiohttp.ClientSession(timeout=self.timeout) as session:
-            await self.refresh_sitemap(session)
-            async def run(row):
-                async with sem:
-                    return row, await self._poll_target(session, row)
-            results = await asyncio.gather(*(run(row) for row in rows), return_exceptions=False)
-        published = 0
+    def _process_results(self, results):
+        """Apply a complete poll's SQLite changes outside the asyncio loop."""
+        events = []
         for row, (target, items, is_profile, error) in results:
             if error:
                 self._set_target_state(target, error)
@@ -451,8 +442,8 @@ class ReferralPoller:
             for slug, item in items:
                 if not isinstance(item, dict):
                     continue
-                # A code endpoint reveals its owner.  Registering that profile
-                # is what makes future giveaways discoverable automatically.
+                # A code endpoint reveals its owner. Register it so future
+                # giveaways can be found through the profile endpoint.
                 owner = (item.get("host") or {}).get("page") if target.site == "upgrader" else slug
                 if owner:
                     profile_url = (
@@ -463,12 +454,47 @@ class ReferralPoller:
                     self.register_url(profile_url, seeded=True)
                 event = self._record(target, slug, item, baseline=baseline)
                 if event:
-                    try:
-                        await self._publish(event)
-                        published += 1
-                    except Exception as exc:
-                        log.warning("raffle delivery failed site=%s code=%s: %s", target.site, event["code"], exc)
+                    events.append(event)
             self._set_target_state(target)
+        return events
+
+    async def poll_once(self):
+        poll_started = time.monotonic()
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT id,site,kind,target_key,target_url,slug,code,seeded FROM referral_targets WHERE enabled=1 ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return 0
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            await self.refresh_sitemap(session)
+            results = [None] * len(rows)
+            next_row = 0
+
+            async def worker():
+                nonlocal next_row
+                while next_row < len(rows):
+                    index = next_row
+                    next_row += 1
+                    row = rows[index]
+                    results[index] = (row, await self._poll_target(session, row))
+
+            await asyncio.gather(*(worker() for _ in range(min(self.concurrency, len(rows)))))
+        fetched_at = time.monotonic()
+        events = await asyncio.to_thread(self._process_results, results)
+        processed_at = time.monotonic()
+        published = 0
+        for event in events:
+            try:
+                await self._publish(event)
+                published += 1
+            except Exception as exc:
+                log.warning("raffle delivery failed site=%s code=%s: %s", event["site"], event["code"], exc)
+        finished_at = time.monotonic()
+        log.info("poll timings targets=%s fetch=%.3fs sqlite=%.3fs publish=%.3fs total=%.3fs",
+                 len(rows), fetched_at-poll_started, processed_at-fetched_at,
+                 finished_at-processed_at, finished_at-poll_started)
         return published
 
     async def run(self):
