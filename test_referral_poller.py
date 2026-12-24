@@ -15,6 +15,10 @@ class ReferralPollerTests(unittest.TestCase):
             "CREATE TABLE raffles (id INTEGER PRIMARY KEY, channel TEXT, site TEXT, raffle_url TEXT, "
             "raffle_id TEXT, first_seen TEXT, last_seen TEXT, message_count INTEGER, status TEXT)"
         )
+        conn.execute(
+            "CREATE TABLE yt_raffles (site TEXT, code TEXT, state TEXT, video TEXT, url TEXT, author TEXT, "
+            "PRIMARY KEY(site,code))"
+        )
         conn.commit()
         conn.close()
 
@@ -71,6 +75,20 @@ class ReferralPollerTests(unittest.TestCase):
         item2 = {"code": "DEF456", "status": "active", "title": "Gloves"}
         event = poller._record(target, "host", item2, baseline=False)
         self.assertEqual((event["code"], event["url"]), ("DEF456", "https://raffles.upgrader.vip/r/DEF456"))
+
+    def test_existing_message_reservation_blocks_api_repost(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        conn = sqlite3.connect(self.path)
+        conn.execute("INSERT INTO yt_raffles(site,code,state) VALUES('upgrader','ABC123','external')")
+        conn.commit()
+        conn.close()
+        target = Target("upgrader", "raffle", "ABC123", "https://raffles.upgrader.vip/r/ABC123", code="ABC123")
+        item = {"code": "ABC123", "status": "active", "title": "Knife"}
+        self.assertIsNone(poller._record(target, "creator", item, baseline=False))
+        conn = sqlite3.connect(self.path)
+        self.assertEqual(conn.execute("SELECT published FROM referral_seen").fetchone()[0], 1)
+        conn.close()
 
 
 if __name__ == "__main__":

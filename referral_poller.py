@@ -150,6 +150,15 @@ class ReferralPoller:
                     published INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(site, identity)
                 );
+                CREATE TABLE IF NOT EXISTS yt_raffles (
+                    site TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    state TEXT,
+                    video TEXT,
+                    url TEXT,
+                    author TEXT,
+                    PRIMARY KEY(site, code)
+                );
                 """
             )
             # The legacy raffle table is the source of the existing 500+ links.
@@ -336,9 +345,24 @@ class ReferralPoller:
                 conn.execute("UPDATE referral_seen SET last_seen=? WHERE id=?", (now, row[0]))
                 conn.commit()
                 return None if row[1] or baseline else {"url": url, "site": target.site, "slug": slug, "code": code, "item": item, "seen_id": row[0]}
+            # The live message scanners reserve exact raffle codes in yt_raffles.
+            # Respect that reservation so an API discovery cannot repost a raffle
+            # that was already queued from its source message.
+            reserved = conn.execute("SELECT 1 FROM yt_raffles WHERE site=? AND code=?", (target.site, code)).fetchone()
+            if reserved:
+                conn.execute(
+                    "INSERT INTO referral_seen (site,identity,raffle_url,slug,code,payload,first_seen,last_seen,published) VALUES (?,?,?,?,?,?,?,?,1)",
+                    (target.site, identity, url, slug, code, json.dumps(item, ensure_ascii=False), now, now),
+                )
+                conn.commit()
+                return None
             conn.execute(
                 "INSERT INTO referral_seen (site,identity,raffle_url,slug,code,payload,first_seen,last_seen,published) VALUES (?,?,?,?,?,?,?,?,?)",
                 (target.site, identity, url, slug, code, json.dumps(item, ensure_ascii=False), now, now, int(bool(baseline))),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO yt_raffles (site,code,state,url,author) VALUES (?,?,?,?,?)",
+                (target.site, code, "external", url, slug),
             )
             conn.commit()
             if baseline:
