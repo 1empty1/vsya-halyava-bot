@@ -55,6 +55,12 @@ def parse_target_url(value: str) -> Target | None:
     host = parts.netloc.lower().split(":", 1)[0]
     path = [p for p in parts.path.split("/") if p]
     if host in UPGRADER_HOSTS:
+        # Upgrader raffle links normally include the owner's slug:
+        # /<profile>/r/<code>. Keep supporting the short /r/<code> form too.
+        if len(path) >= 3 and path[1].lower() == "r":
+            slug, code = path[0].lower(), path[2].upper()
+            if re.fullmatch(r"[A-Za-z0-9_-]{2,80}", slug) and re.fullmatch(r"[A-Z0-9_-]{3,64}", code):
+                return Target("upgrader", "raffle", f"{slug}/{code}", f"https://{host}/{slug}/r/{code}", slug=slug, code=code)
         if len(path) >= 2 and path[0].lower() == "r":
             code = path[1].upper()
             if re.fullmatch(r"[A-Z0-9_-]{3,64}", code):
@@ -362,8 +368,13 @@ class ReferralPoller:
                 # A code endpoint reveals its owner.  Registering that profile
                 # is what makes future giveaways discoverable automatically.
                 owner = (item.get("host") or {}).get("page") if target.site == "upgrader" else slug
-                if owner and target.site == "upgrader":
-                    self.register_url(f"https://raffles.upgrader.vip/{owner}", seeded=True)
+                if owner:
+                    profile_url = (
+                        f"https://raffles.upgrader.vip/{owner}"
+                        if target.site == "upgrader"
+                        else f"https://raffles.caser.gg/{owner}"
+                    )
+                    self.register_url(profile_url, seeded=True)
                 event = self._record(target, slug, item, baseline=baseline)
                 if event:
                     try:

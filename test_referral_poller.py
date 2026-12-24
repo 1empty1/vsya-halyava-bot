@@ -26,8 +26,11 @@ class ReferralPollerTests(unittest.TestCase):
 
     def test_parses_profile_and_full_raffle_urls(self):
         upgrader = parse_target_url("https://raffles.upgrader.best/r/AbC123")
+        upgrader_full = parse_target_url("https://raffles.upgrader.vip/creator/r/AbC123")
         caser = parse_target_url("https://raffles.caser.gg/creator/r/X9Y8Z7")
         self.assertEqual((upgrader.site, upgrader.kind, upgrader.code), ("upgrader", "raffle", "ABC123"))
+        self.assertEqual((upgrader_full.site, upgrader_full.kind, upgrader_full.slug, upgrader_full.code),
+                         ("upgrader", "raffle", "creator", "ABC123"))
         self.assertEqual((caser.site, caser.slug, caser.code), ("caser", "creator", "X9Y8Z7"))
         self.assertEqual(len(extract_targets("https://raffles.upgrader.vip/host and https://raffles.upgrader.vip/host")), 1)
 
