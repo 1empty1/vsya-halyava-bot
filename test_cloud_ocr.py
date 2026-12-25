@@ -53,7 +53,7 @@ class CloudRequestTests(unittest.TestCase):
    items=recognize('unused.jpg','test-key',['Cache','Админ'],timings)
   self.assertEqual([item['code'] for item in items],['MD-AAAA-BBBB-CCCC','MD-ABCD-EFGH-IJKL'])
   self.assertEqual(session.post.call_count,2)
-  self.assertIn('codes_retry',timings)
+  self.assertIn('full_image',timings)
   for call in session.post.call_args_list:
    self.assertLessEqual(call.kwargs['json']['max_completion_tokens'],512)
 
@@ -85,6 +85,59 @@ class CloudRequestTests(unittest.TestCase):
     self.assertEqual([item['code'] for item in items], codes)
     self.assertEqual([item['case'] for item in items], expected_names)
     self.assertEqual('cases' in timings, requests == 2)
+
+class CloudRecoveryTests(unittest.TestCase):
+    codes = ['MD-XZWJ-SIKW-4WSX', 'MD-4ENK-7VLG-62J8', 'MD-MJ4F-H17K-74R7']
+    names = ['Bandurka', 'Паучий', 'Императорский']
+
+    def scan(self, *responses):
+        from cloud_ocr import recognize
+        contexts = []
+        for rows in responses:
+            if isinstance(rows, Exception):
+                contexts.append(rows)
+                continue
+            context = MagicMock()
+            context.__aenter__.return_value = MagicMock()
+            context.__aenter__.return_value.json = AsyncMock(
+                return_value={'choices': [{'message': {'content': json.dumps(rows)}}]})
+            contexts.append(context)
+        timings = {}
+        with patch('cloud_ocr.prepare', return_value=(b'rows', b'original', 4)) as prepare, patch(
+                'aiohttp.ClientSession') as client:
+            post = client.return_value.__aenter__.return_value.post = MagicMock()
+            post.side_effect = contexts
+            result = recognize('10655.jpg', 'test', self.names, timings)
+            prepare.assert_called_once()
+            self.assertEqual(post.call_count, len(responses))
+        return result, timings
+
+    def test_bandurka_10655_three_valid_codes_with_extra_heading(self):
+        for rows in [self.codes, ['', *self.codes]]:
+            items, timings = self.scan(rows)
+            self.assertEqual([i['case'] for i in items], self.names)
+            self.assertEqual([i['code'] for i in items], self.codes)
+            self.assertNotIn('full_image', timings)
+
+    def test_missing_codes_or_timeout_recheck_whole_image_once(self):
+        for rows in [TimeoutError(), self.codes[:2], ['', *self.codes[:2], '']]:
+            items, timings = self.scan(rows, self.codes)
+            self.assertIn('full_image', timings)
+            self.assertEqual([i['code'] for i in items], self.codes)
+
+    def test_retry_cannot_erase_valid_codes_or_assign_wrong_cases(self):
+        items, _ = self.scan(['', *self.codes[:2], ''], TimeoutError())
+        self.assertEqual(items, [{'code': code, 'case': ''} for code in self.codes[:2]])
+
+    def test_advertised_but_empty_is_not_a_success(self):
+        with self.assertRaisesRegex(ValueError, 'Missing advertised'):
+            self.scan([''] * 4, [])
+
+    def test_auth_failure_is_not_retried(self):
+        import aiohttp
+        with self.assertRaises(aiohttp.ClientResponseError):
+            self.scan(aiohttp.ClientResponseError(None, (), status=401))
+
 
 class CloudTests(unittest.IsolatedAsyncioTestCase):
  def test_merges_split_glyph_runs_for_one_code_line(self):

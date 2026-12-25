@@ -166,11 +166,11 @@ class OCRWorker:
     async def request(self, path, masked_codes=(), case_names=()):
         payload = json.dumps([str(path), masked_codes, case_names]).encode() + b'\n'
         async with self.lock:
+            deadline = asyncio.get_running_loop().time() + 8
             for attempt in range(2):
-                await self.start()
                 try:
-                    # The cloud path is independently capped at 4.8s.
-                    async with asyncio.timeout(25):
+                    async with asyncio.timeout_at(deadline):
+                        await self.start()
                         self.process.stdin.write(payload)
                         await self.process.stdin.drain()
                         line = await self.process.stdout.readline()
@@ -197,10 +197,6 @@ class OCRWorker:
                     raise RuntimeError('OCR returned an unexpected backend')
                 if result.get('rss_mb', 0) > 180:
                     await self.close()
-                    try:
-                        await self.start()
-                    except OSError:
-                        log.warning('OCR preloading deferred')
                 return result
 
 
@@ -445,28 +441,17 @@ def process_image(path, masked_codes, case_names):
     timings = {}
     if not os.getenv('GROQ_API_KEY'):
         raise RuntimeError('Cloud OCR is not configured')
-    last_error = None
-    for attempt in range(2):
-        try:
-            if masked_codes:
-                from cloud_ocr import recognize_masked
-                async def masked_request():
-                    return await asyncio.wait_for(asyncio.to_thread(
-                        recognize_masked, path, os.environ['GROQ_API_KEY'], masked_codes, case_names), timeout=6.5)
-                codes = asyncio.run(masked_request())
-                return {'codes': codes, 'backend': 'groq-masked-suffix', 'attempt': attempt + 1}
-            from cloud_ocr import recognize
-            codes = recognize(path, os.environ['GROQ_API_KEY'], case_names, timings)
-            backend = 'groq-full-image' if 'full_image' in timings else 'groq-crops'
-            return {'codes': codes, 'backend': backend, 'timings': timings, 'attempt': attempt + 1}
-        except Exception as cloud_error:
-            last_error = cloud_error
-            if attempt == 0:
-                # A short second cloud request handles transient API and model
-                # parsing failures without loading a local OCR model.
-                time.sleep(0.15)
-    raise RuntimeError('Cloud OCR failed after 2 attempts: ' + type(last_error).__name__ + ':' +
-                       str(last_error)[:120]) from last_error
+    from cloud_ocr import recognize, recognize_masked
+    key = os.environ['GROQ_API_KEY']
+    if masked_codes:
+        codes = recognize_masked(path, key, masked_codes, case_names, timings)
+        backend = 'groq-masked-suffix'
+    else:
+        codes = recognize(path, key, case_names, timings)
+        backend = 'groq-full-image' if 'full_image' in timings else 'groq-crops'
+    return {'codes': codes, 'backend': backend, 'timings': timings,
+            'fallback_reason': timings.get('retry_reason', ''),
+            'attempt': 1 + int('retry_reason' in timings)}
 
 
 def main():
@@ -476,6 +461,12 @@ def main():
         print(json.dumps(process_image(sys.argv[1], masked, names)))
         return
 
+    if os.getenv('GROQ_API_KEY'):
+        import cv2
+        import aiohttp
+        from PIL import Image
+        cv2.setNumThreads(1)
+        Image.init()
     print(json.dumps({'worker_ready': True}), flush=True)
 
     for job, line in enumerate(sys.stdin.buffer, 1):
@@ -492,7 +483,8 @@ def main():
                 except (OSError, IndexError, ValueError):
                     pass
         except Exception as exc:
-            result = {'error': type(exc).__name__, 'detail': str(exc)[:160]}
+            status = getattr(exc, 'status', None)
+            result = {'error': type(exc).__name__, 'detail': f'HTTP {status}' if isinstance(status, int) else ''}
         from bandwidth import traffic
         result['ocr_sent'] = traffic.by_source.pop('OCR', 0)
         print(json.dumps(result), flush=True)

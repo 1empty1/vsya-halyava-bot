@@ -41,8 +41,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         import os
         from promo_ocr import process_image
         with patch.dict(os.environ, GROQ_API_KEY='test-key'), patch(
-                'cloud_ocr.recognize', side_effect=ValueError('Invalid promo')) as cloud:
-            with self.assertRaisesRegex(RuntimeError, 'Cloud OCR failed after 2 attempts'):
+                'cloud_ocr.prepare', return_value=(b'crop', b'image', 1)), patch(
+                'aiohttp.ClientSession') as client:
+            cloud = client.return_value.__aenter__.return_value.post = MagicMock()
+            cloud.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
                 process_image('unused.jpg', [], [])
         self.assertEqual(cloud.call_count, 2)
 
@@ -50,9 +53,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         worker = OCRWorker()
         process = fake_worker(b'{"backend":"groq-crops","codes":[]}')
         worker.process = process
-        with patch('promo_ocr.asyncio.timeout', wraps=asyncio.timeout) as deadline:
+        start = asyncio.get_running_loop().time()
+        with patch('promo_ocr.asyncio.timeout_at', wraps=asyncio.timeout_at) as deadline:
             await worker.request('bounded.jpg')
-        self.assertEqual(deadline.call_args.args, (25,))
+        self.assertAlmostEqual(deadline.call_args.args[0] - start, 8, delta=0.1)
 
     async def test_crash_retry_reuse_cloud_only(self):
         crashed = fake_worker(b'', ready=True)

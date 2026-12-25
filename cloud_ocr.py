@@ -33,14 +33,21 @@ def merge_code_fragments(chunks):
     return merged
 
 
+def bounded_picture(path):
+    from PIL import Image
+    with Image.open(path) as source:
+        if source.width * source.height > 20_000_000:
+            raise ValueError('Image too large')
+        source.draft('RGB', (1600, 1600))
+        source.thumbnail((1600, 1600))
+        return source.convert('RGB')
+
+
 def prepare(path):
     import cv2
     import numpy as np
     from PIL import Image, ImageOps
-    Image.MAX_IMAGE_PIXELS = 20_000_000
-    with Image.open(path) as source:
-        source.thumbnail((1600,1600))
-        picture = source.convert('RGB')
+    picture = bounded_picture(path)
     red, green, blue = cv2.split(np.asarray(picture))
     darkest = cv2.min(cv2.min(red, green), blue)
     brightest = cv2.max(cv2.max(red, green), blue)
@@ -138,11 +145,46 @@ def full_image_rows(rows, limit=8):
         raise ValueError('Too many full-image promo codes')
     return result
 
+def crop_codes(rows, count, expected):
+    """A heading can add a crop while the provider returns only real codes."""
+    if isinstance(rows, list) and 0 < len(rows) == expected < count:
+        codes = promo_rows(rows, expected)
+        if len(codes) == expected:
+            return codes
+    return promo_rows(rows, count)
+
+
+async def scan_with_retry(first, retry, timings):
+    """Retry once on transient or malformed responses, sharing a time budget."""
+    import asyncio
+    import aiohttp
+    async with asyncio.timeout(6.3):
+        try:
+            async with asyncio.timeout(3.5):
+                return await first()
+        except aiohttp.ClientResponseError as exc:
+            if exc.status not in (408, 429) and exc.status < 500:
+                raise
+            delay = (exc.headers or {}).get('Retry-After', '0.15')
+            try:
+                delay = max(0.15, float(delay))
+            except ValueError:
+                raise exc
+            if delay > 1:
+                raise
+            timings['retry_reason'] = f'HTTP {exc.status}'
+            await asyncio.sleep(delay)
+        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            timings['retry_reason'] = type(exc).__name__
+        return await retry()
+
+
 def recognize(path,key,caption_names=(),timings=None):
     if timings is None:
         timings = {}
     started = time.monotonic()
     strips,original,count=prepare(path)
+    timings['crop_count'] = count
     timings['prepare'] = round(time.monotonic() - started, 3)
     import asyncio
     import aiohttp
@@ -186,35 +228,48 @@ def recognize(path,key,caption_names=(),timings=None):
                 raw=await timed_request('full_image',content(prompt,original,'image/jpeg'))
                 return full_image_rows(raw)
 
-            if count:
-                code_parts = content(code_prompt, strips, 'image/png')
-                try:
-                    raw_codes = await timed_request('codes', code_parts)
-                    codes = promo_rows(raw_codes, count)
-                except (ValueError, json.JSONDecodeError):
-                    retry_prompt = ('Recheck every isolated row and return exactly one uppercase MagicDrop code per row. '
-                                    'Preserve all characters exactly. Never explain. If a row is not a complete valid '
-                                    'MD-XXXX-XXXX-XXXX code, return an empty string for that row. Return JSON array only.')
-                    raw_codes = await timed_request('codes_retry', content(retry_prompt, strips, 'image/png'))
-                    codes = promo_rows(raw_codes, count)
-            else:
-                codes = []
+            partial = []
+            async def first_scan():
+                nonlocal partial
+                if count:
+                    raw = await timed_request('codes', content(code_prompt, strips, 'image/png'))
+                    partial = crop_codes(raw, count, len(caption_names))
+                    if not partial or len(partial) < len(caption_names):
+                        raise ValueError('Incomplete crops')
+                else:
+                    partial = await full_image_scan()
+                    if len(partial) < len(caption_names):
+                        raise ValueError('Incomplete image')
+                return partial
+
+            try:
+                codes = await scan_with_retry(first_scan, full_image_scan, timings)
+            except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+                if not partial:
+                    raise
+                codes = partial
+            if len(partial) > len(codes):
+                codes = partial
             if not codes:
-                codes = await full_image_scan()
-            if not codes:
+                if caption_names:
+                    raise ValueError('Missing advertised codes')
                 return []
             code_count=len(codes)
             if len(caption_names) == code_count:
                 return [{'code': code, 'case': case} for code, case in zip(codes, caption_names)]
+            if len(caption_names) > code_count or time.monotonic() - started > 6:
+                return [{'code': code, 'case': ''} for code in codes]
             try:
-                cases=await timed_request('cases', content(case_prompt.format(count=code_count),original,'image/jpeg'))
+                cases = await asyncio.wait_for(timed_request('cases', content(
+                    case_prompt.format(count=code_count), original, 'image/jpeg')), timeout=1.1)
             except Exception:
                 cases=[]
             if isinstance(cases,list) and len(cases)==2*code_count and cases[:code_count]==cases[code_count:]:
                 cases=cases[:code_count]
             if not isinstance(cases,list) or len(cases)!=code_count:cases=['']*code_count
+            cases = [v if isinstance(v, str) and len(v) <= 100 else '' for v in cases]
             return parse(json.dumps({'items':[{'code':code,'case':case} for code,case in zip(codes,cases)]}),code_count)
-    return asyncio.run(asyncio.wait_for(call(), timeout=4.8))
+    return asyncio.run(call())
 
 def parse_masked_suffixes(masked_codes,case_names,values):
     expected=[len(code.rsplit('-',1)[1]) for code in masked_codes]
@@ -246,7 +301,10 @@ def barrel_sheet(photo, expected, *, paired=False):
     if image is None:
         raise ValueError('Invalid puzzle image')
     width = 768
-    image = cv2.resize(image, (width, round(image.shape[0]*width/image.shape[1])))
+    height = round(image.shape[0]*width/image.shape[1])
+    if not 1 <= height <= 2400:
+        return None
+    image = cv2.resize(image, (width, height))
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     orange = cv2.inRange(hsv,
                          (3, 90, 90), (34, 255, 255))
@@ -287,13 +345,14 @@ def barrel_sheet(photo, expected, *, paired=False):
     return cv2.imencode('.jpg', np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY,96])[1].tobytes()
 
 
-def recognize_masked(path,key,masked_codes,case_names):
+def recognize_masked(path,key,masked_codes,case_names,timings=None):
     """Read only the missing suffix glyphs for explicitly masked caption codes."""
     import asyncio
     import aiohttp
     from bandwidth import trace
-    with open(path,'rb') as image:
-        photo=image.read()
+    with bounded_picture(path) as image, io.BytesIO() as buffer:
+        image.save(buffer, format='JPEG', quality=96)
+        photo = buffer.getvalue()
     expected=[len(code.rsplit('-',1)[1]) for code in masked_codes]
     if not masked_codes or len(masked_codes)!=len(case_names) or any(n<1 or n>4 for n in expected):
         raise ValueError('Masked code and case counts do not match')
@@ -315,7 +374,7 @@ def recognize_masked(path,key,masked_codes,case_names):
                    'left to right. Slashed oval is digit 0. Do not combine the two groups.')
     encoded = base64.b64encode(sheet or photo).decode()
     async def call():
-        async with aiohttp.ClientSession(trace_configs=[trace()], trust_env=True,timeout=aiohttp.ClientTimeout(total=25)) as session:
+        async with aiohttp.ClientSession(trace_configs=[trace()], trust_env=True,timeout=aiohttp.ClientTimeout(total=3.5)) as session:
             async with session.post('https://api.groq.com/openai/v1/chat/completions',
                 json={'model':'qwen/qwen3.8-27b','messages':[{'role':'user','content':[
                     {'type':'text','text':prompt},
@@ -326,7 +385,7 @@ def recognize_masked(path,key,masked_codes,case_names):
                 text=data['choices'][0]['message']['content'].strip()
                 values=json.loads(re.sub(r'^```(?:json)?\s*|\s*```$','',text))
                 return parse_puzzle(masked_codes,case_names,values,bool(sheet))
-    return asyncio.run(call())
+    return asyncio.run(scan_with_retry(call, call, timings if timings is not None else {}))
 
 
 def parse_puzzle(codes, names, values, paired):
