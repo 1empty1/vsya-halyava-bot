@@ -22,12 +22,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             args[-1]['full_image'] = 0.4
             return []
         with patch.dict(os.environ, GROQ_API_KEY='test-key'), patch(
-                'cloud_ocr.recognize', side_effect=recognize), patch(
-                'promo_ocr.local_fallback') as local:
+                'cloud_ocr.recognize', side_effect=recognize) as cloud:
             result = process_image('unused.jpg', [], [])
         self.assertEqual(result['codes'], [])
         self.assertEqual(result['backend'], 'groq-full-image')
-        local.assert_not_called()
+        cloud.assert_called_once()
 
     async def test_start_waits_for_worker_initialization(self):
         worker = OCRWorker()
@@ -38,19 +37,16 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(worker.process, process)
         await worker.close()
 
-    def test_cloud_failure_uses_fast_local_fallback(self):
+    def test_cloud_failure_does_not_start_local_fallback(self):
         import os
         from promo_ocr import process_image
         with patch.dict(os.environ, GROQ_API_KEY='test-key'), patch(
-                'cloud_ocr.recognize', side_effect=ValueError('Invalid promo')) as cloud, patch(
-                'promo_ocr.local_fallback', return_value=['MD-AAAA-BBBB-CCCC']) as local:
-            result = process_image('unused.jpg', [], [])
-        cloud.assert_called_once()
-        local.assert_called_once_with('unused.jpg')
-        self.assertEqual(result['backend'], 'local-fallback')
-        self.assertEqual(result['codes'], ['MD-AAAA-BBBB-CCCC'])
+                'cloud_ocr.recognize', side_effect=ValueError('Invalid promo')) as cloud:
+            with self.assertRaisesRegex(RuntimeError, 'Cloud OCR failed after 2 attempts'):
+                process_image('unused.jpg', [], [])
+        self.assertEqual(cloud.call_count, 2)
 
-    async def test_worker_has_bounded_cloud_and_local_recovery_deadline(self):
+    async def test_worker_has_bounded_cloud_deadline(self):
         worker = OCRWorker()
         process = fake_worker(b'{"backend":"groq-crops","codes":[]}')
         worker.process = process
@@ -76,17 +72,14 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(spawn.await_count, 2)
             self.assertIsNone(worker.process)
 
-    async def test_local_fallback_backend_is_accepted_and_recycled(self):
+    async def test_local_fallback_backend_is_rejected(self):
         worker = OCRWorker()
         process = fake_worker(b'{"backend":"local-fallback","codes":[]}')
         worker.process = process
-        replacement = fake_worker(ready=True)
-        with patch('asyncio.create_subprocess_exec', new=AsyncMock(return_value=replacement)):
-            result = await worker.request('fallback.jpg')
-        self.assertEqual(result['backend'], 'local-fallback')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected backend'):
+            await worker.request('fallback.jpg')
         process.wait.assert_awaited_once()
-        self.assertIs(worker.process, replacement)
-        await worker.close()
+        self.assertIsNone(worker.process)
 
     async def test_cancel_discards_partial_reply(self):
         worker = OCRWorker()

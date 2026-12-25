@@ -1,4 +1,4 @@
-"""Bounded photo OCR queue; reuse cloud imports and recycle after local inference."""
+"""Bounded photo OCR queue using the cloud OCR service only."""
 import html
 import asyncio
 import hashlib
@@ -169,8 +169,7 @@ class OCRWorker:
             for attempt in range(2):
                 await self.start()
                 try:
-                    # The cloud path is independently capped at 4.8s. Leave room
-                    # for the local recovery path when the provider rejects a row.
+                    # The cloud path is independently capped at 4.8s.
                     async with asyncio.timeout(25):
                         self.process.stdin.write(payload)
                         await self.process.stdin.drain()
@@ -190,11 +189,13 @@ class OCRWorker:
                     raise
                 if result.get('error'):
                     await self.close()
-                    raise RuntimeError('OCR failed: ' + result['error'])
-                if result.get('backend') not in ('groq-crops', 'groq-full-image', 'groq-masked-suffix', 'local-fallback'):
+                    detail = result.get('detail', '')
+                    suffix = ': ' + detail if detail else ''
+                    raise RuntimeError('OCR failed: ' + result['error'] + suffix)
+                if result.get('backend') not in ('groq-crops', 'groq-full-image', 'groq-masked-suffix'):
                     await self.close()
                     raise RuntimeError('OCR returned an unexpected backend')
-                if result.get('backend') == 'local-fallback' or result.get('rss_mb', 0) > 180:
+                if result.get('rss_mb', 0) > 180:
                     await self.close()
                     try:
                         await self.start()
@@ -273,10 +274,10 @@ class PhotoPromos:
             started = time.monotonic()
             result = await self.worker.request(path, masked_codes or [], case_names or caption_names or [])
             log.info('Photo OCR child chat=%s post=%s backend=%s download=%.3fs child=%.3fs stages=%s fallback=%s peak_rss_mb=%s rss_mb=%s',
-                     *post, result.get('backend', 'local'), download_seconds, time.monotonic() - started,
+                     *post, result.get('backend', 'unknown'), download_seconds, time.monotonic() - started,
                      result.get('timings', {}), result.get('fallback_reason', ''), result.get('peak_rss_mb', 'unknown'),
                      result.get('rss_mb', 'unknown'))
-            self.last_backend = result.get('backend','local')
+            self.last_backend = result.get('backend','unknown')
             self.last_fallback = result.get('fallback_reason','')
             return result['codes']
 
@@ -412,106 +413,60 @@ class PhotoPromos:
                 self.status['ocr']='ready'
 
 def refine_ones(crop, code):
-    """Conservative 1 -> I correction for clear, separated white banner lettering.
-
-    Require all 14 alphanumeric glyphs and agreement at three thresholds.
-    No substitutions for other fonts, touching glyphs, O/0 or missing components.
-    """
+    """Conservative correction for a straight capital I mistaken for digit 1."""
     import cv2
-    gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
-    positions=[i for i,c in enumerate(code) if c!='-']
-    if len(positions)!=14 or crop.shape[0]<20:return code
-    votes=[]
-    for threshold in (160,180,200):
-        _,mask=cv2.threshold(gray,threshold,255,cv2.THRESH_BINARY)
-        _,_,stats,_=cv2.connectedComponentsWithStats(mask)
-        glyphs=sorted((x,y,w,h,area) for x,y,w,h,area in stats[1:] if h>=crop.shape[0]*.55 and w>=2)
-        if len(glyphs)!=14:return code
-        heights=[g[3] for g in glyphs]
-        if min(heights)/max(heights)<.8:return code
-        corrected=set()
-        for index,(x,y,w,h,area) in enumerate(glyphs):
-            if code[positions[index]]!='1':continue
-            if .10<=w/h<=.32 and area/(w*h)>=.90:
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    positions = [i for i, char in enumerate(code) if char != '-']
+    if len(positions) != 14 or crop.shape[0] < 20:
+        return code
+    votes = []
+    for threshold in (160, 180, 200):
+        _, mask = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        glyphs = sorted((x, y, w, h, area) for x, y, w, h, area in stats[1:]
+                        if h >= crop.shape[0] * .55 and w >= 2)
+        if len(glyphs) != 14:
+            return code
+        heights = [glyph[3] for glyph in glyphs]
+        if min(heights) / max(heights) < .8:
+            return code
+        corrected = set()
+        for index, (_, _, width, height, area) in enumerate(glyphs):
+            if code[positions[index]] != '1':
+                continue
+            if .10 <= width / height <= .32 and area / (width * height) >= .90:
                 corrected.add(positions[index])
         votes.append(corrected)
-    agreed=set.intersection(*votes)
-    return ''.join('I' if i in agreed else c for i,c in enumerate(code))
-
-
-def recognize_image(engine,pixels):
-    rows,_=engine(pixels)
-    candidates=[]
-    for box,text,score in rows or []:
-        codes=extract_codes([(box,text,score)])
-        if not codes:continue
-        # Geometry is only safe when the detected line contains exactly one code.
-        compact=re.sub(r'\s+', '', str(text).upper()).translate(str.maketrans({'–':'-','—':'-','−':'-'}))
-        code=codes[0]['code']
-        if len(codes)==1 and compact==code and '1' in code:
-            xs=[v[0] for v in box];ys=[v[1] for v in box]
-            crop=pixels[max(0,int(min(ys))-3):min(pixels.shape[0],int(max(ys))+4),max(0,int(min(xs))-3):min(pixels.shape[1],int(max(xs))+4)]
-            if crop.size:codes[0]['code']=refine_ones(crop,code)
-        candidates.extend(codes)
-    return list({c['code']:c for c in candidates}.values())
-
-
-def make_engine():
-    from rapidocr_onnxruntime import RapidOCR
-    from rapidocr_onnxruntime.ch_ppocr_det.utils import DetPreProcess
-    engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1,
-                      rec_batch_num=1, cls_batch_num=1, use_cls=False)
-    # RapidOCR 1.4.4's default expands the SHORT edge to 736px. On wide
-    # banners this blows up the detector tensor. Bound the LONG edge instead.
-    detector = engine.text_det
-    detector.get_preprocess = lambda _: DetPreProcess(736, 'max', detector.mean, detector.std)
-    return engine
-
-
-_LOCAL_ENGINE = None
-
-
-def local_fallback(path):
-    global _LOCAL_ENGINE
-    from PIL import Image
-    import numpy as np
-    Image.MAX_IMAGE_PIXELS = 20_000_000
-    if _LOCAL_ENGINE is None:
-        _LOCAL_ENGINE = make_engine()
-    with Image.open(path) as picture:
-        picture = picture.convert('RGB')
-        picture.thumbnail((1600, 1600))
-        pixels = np.array(picture)[:, :, ::-1].copy()
-    return recognize_image(_LOCAL_ENGINE, pixels)
+    agreed = set.intersection(*votes)
+    return ''.join('I' if index in agreed else char for index, char in enumerate(code))
 
 
 def process_image(path, masked_codes, case_names):
     timings = {}
     if not os.getenv('GROQ_API_KEY'):
         raise RuntimeError('Cloud OCR is not configured')
-    try:
-        if masked_codes:
-            from cloud_ocr import recognize_masked
-            async def masked_request():
-                return await asyncio.wait_for(asyncio.to_thread(
-                    recognize_masked, path, os.environ['GROQ_API_KEY'], masked_codes, case_names), timeout=6.5)
-            codes = asyncio.run(masked_request())
-            return {'codes': codes, 'backend': 'groq-masked-suffix'}
-        from cloud_ocr import recognize
-        codes = recognize(path, os.environ['GROQ_API_KEY'], case_names, timings)
-        backend = 'groq-full-image' if 'full_image' in timings else 'groq-crops'
-        return {'codes': codes, 'backend': backend, 'timings': timings}
-    except Exception as cloud_error:
-        started = time.monotonic()
+    last_error = None
+    for attempt in range(2):
         try:
-            codes = local_fallback(path)
-            timings['local_fallback'] = round(time.monotonic() - started, 3)
-            return {'codes': codes, 'backend': 'local-fallback',
-                    'fallback_reason': type(cloud_error).__name__ + ':' + str(cloud_error)[:80],
-                    'timings': timings}
-        except Exception as local_error:
-            raise RuntimeError('Cloud and local OCR failed: ' + type(cloud_error).__name__ + '/' +
-                               type(local_error).__name__) from local_error
+            if masked_codes:
+                from cloud_ocr import recognize_masked
+                async def masked_request():
+                    return await asyncio.wait_for(asyncio.to_thread(
+                        recognize_masked, path, os.environ['GROQ_API_KEY'], masked_codes, case_names), timeout=6.5)
+                codes = asyncio.run(masked_request())
+                return {'codes': codes, 'backend': 'groq-masked-suffix', 'attempt': attempt + 1}
+            from cloud_ocr import recognize
+            codes = recognize(path, os.environ['GROQ_API_KEY'], case_names, timings)
+            backend = 'groq-full-image' if 'full_image' in timings else 'groq-crops'
+            return {'codes': codes, 'backend': backend, 'timings': timings, 'attempt': attempt + 1}
+        except Exception as cloud_error:
+            last_error = cloud_error
+            if attempt == 0:
+                # A short second cloud request handles transient API and model
+                # parsing failures without loading a local OCR model.
+                time.sleep(0.15)
+    raise RuntimeError('Cloud OCR failed after 2 attempts: ' + type(last_error).__name__ + ':' +
+                       str(last_error)[:120]) from last_error
 
 
 def main():
@@ -520,14 +475,6 @@ def main():
         names = json.loads(sys.argv[3]) if len(sys.argv) > 3 else []
         print(json.dumps(process_image(sys.argv[1], masked, names)))
         return
-
-    if os.getenv('GROQ_API_KEY'):
-        # Import before the first post arrives. Keep RapidOCR lazy.
-        import aiohttp
-        import cv2
-        import cloud_ocr
-        from PIL import Image, ImageOps
-        Image.init()
 
     print(json.dumps({'worker_ready': True}), flush=True)
 
@@ -545,11 +492,11 @@ def main():
                 except (OSError, IndexError, ValueError):
                     pass
         except Exception as exc:
-            result = {'error': type(exc).__name__}
+            result = {'error': type(exc).__name__, 'detail': str(exc)[:160]}
         from bandwidth import traffic
         result['ocr_sent'] = traffic.by_source.pop('OCR', 0)
         print(json.dumps(result), flush=True)
-        if result.get('backend') == 'local-fallback' or 'error' in result:
+        if 'error' in result:
             return
 
 
