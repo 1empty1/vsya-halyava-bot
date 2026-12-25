@@ -75,28 +75,38 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.db.commit()
         poller = ReferralPoller(self.scan.path, None, None)
         poller.initialize()
-        self.db.execute("UPDATE referral_targets SET fail_count=3,last_error='HTTP 404' WHERE kind='wheel' AND slug='sheva'")
+        poller.register_url("https://raffles.caser.new/examplemissing")
+        self.db.execute("UPDATE referral_targets SET fail_count=3,last_error='HTTP 404' WHERE kind='wheel' AND slug='examplemissing'")
         self.db.commit()
         self.bot.admin.app['scanner_status']['referrals'] = {
             'finished_at': 1797296467, 'seconds': 201, 'checked': 202, 'total': 202,
             'active': {'csr': {'code': 'AB1234', 'title': '<Knife>'}}}
 
+    async def test_explicit_profile_add_can_restore_retired_address(self):
+        import monitor_panel
+        from referral_poller import ReferralPoller
+        self.prepare_wheels()
+        self.assertFalse(self.db.execute("SELECT 1 FROM referral_targets WHERE slug='sheva'").fetchone())
+        monitor_panel.add_profile(self.db, 'https://raffles.caser.gg/sheva')
+        ReferralPoller(self.scan.path,None,None).initialize()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM referral_targets WHERE slug='sheva'").fetchone()[0], 2)
+
     async def test_wheel_controls_are_owner_only_and_keep_tickets(self):
         self.prepare_wheels()
         result = await self.click('wheels:errors:0')
-        self.assertIn('sheva', str(result))
+        self.assertIn('examplemissing', str(result))
         self.assertIn('404', result['text'])
-        self.assertIn('sheva', (await self.click('failures:0'))['text'])
+        self.assertIn('examplemissing', (await self.click('failures:0'))['text'])
         self.assertIn('Caser', (await self.click('sites'))['text'])
         self.assertIn('активных 1', (await self.click('home'))['text'])
         self.assertIn('&lt;Knife&gt;', (await self.click('wheels:active:0'))['text'])
-        key = self.db.execute("SELECT id FROM referral_targets WHERE kind='wheel' AND slug='sheva'").fetchone()[0]
+        key = self.db.execute("SELECT id FROM referral_targets WHERE kind='wheel' AND slug='examplemissing'").fetchone()[0]
         self.assertTrue((await self.click(f'wheelset:{key}:0', 2))['show_alert'])
         await self.click(f'wheelset:{key}:0')
         await self.click(f'wheelset:{key}:0')
-        self.assertEqual(dict(self.db.execute("SELECT kind,enabled FROM referral_targets WHERE slug='sheva'")),
+        self.assertEqual(dict(self.db.execute("SELECT kind,enabled FROM referral_targets WHERE slug='examplemissing'")),
                          {'profile': 1, 'wheel': 0})
-        self.assertIn('sheva', str(await self.click('wheels:paused:0')))
+        self.assertIn('examplemissing', str(await self.click('wheels:paused:0')))
         await self.click(f'wheelset:{key}:1')
         self.assertEqual(self.db.execute("SELECT enabled FROM referral_targets WHERE id=?", (key,)).fetchone()[0], 1)
 

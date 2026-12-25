@@ -33,6 +33,13 @@ CASER_HOSTS = {"raffles.caser.gg", "raffles.caser.one", "raffles.caser.new"}
 CASER_API_BASE = os.getenv("CASER_API_BASE", "https://raffles.caser.one").rstrip("/")
 CASER_PUBLIC_BASE = os.getenv("CASER_PUBLIC_BASE", "https://raffles.caser.new").rstrip("/")
 CASER_PROFILES_PATH = Path(__file__).with_name('caser_profiles.json')
+CASER_CANDIDATES_PATH = Path(__file__).with_name('caser_candidates.json')
+# Retire only the owner's 13 confirmed 404s. Never purge historical posts.
+RETIRED_CASER = frozenset({
+    'closetap', 'closetapehttps', 'cutieroverhttps', 'd9d9volodyahttps', 'd9d9volodyav',
+    'enzzai', 'm1xerboyhttps', 'poseidonskiyhttps', 'roman163icehttps', 'roman163icev',
+    'sergohttps', 'sheva', 'skywhywalkerj',
+})
 URL_PATTERN = re.compile(
     r"(?:https?://)?(?:raffles\.)?(?:upgrader\.(?:vip|pro|best)|caser\.(?:gg|one|new))\S+",
     re.IGNORECASE,
@@ -227,6 +234,15 @@ class ReferralPoller:
                 );
                 """
             )
+            # One-time removal, including restored copies. An explicit admin
+            # addition can opt a profile back in if the author returns.
+            conn.execute("CREATE TABLE IF NOT EXISTS caser_retired(slug TEXT PRIMARY KEY, restored INTEGER DEFAULT 0)")
+            conn.executemany('INSERT OR IGNORE INTO caser_retired(slug) VALUES(?)',
+                             [(name,) for name in sorted(RETIRED_CASER)])
+            removed = conn.execute("""DELETE FROM referral_targets WHERE site='caser'
+                AND slug IN (SELECT slug FROM caser_retired WHERE restored=0)""").rowcount
+            if removed:
+                log.info('Removed %s Caser targets from retired profiles', removed)
             # The legacy raffle table is the source of the existing 500+ links.
             # Copying its identities makes the migration idempotent and prevents
             # a deployment from reposting everything that was already delivered.
@@ -284,6 +300,9 @@ class ReferralPoller:
 
     @staticmethod
     def _insert_target(conn, target: Target, seeded=True):
+        if target.site == 'caser' and target.slug in RETIRED_CASER and conn.execute(
+                'SELECT 1 FROM caser_retired WHERE slug=? AND restored=0', (target.slug,)).fetchone():
+            return
         conn.execute(
             "INSERT INTO referral_targets "
             "(site,kind,target_key,target_url,slug,code,seeded) VALUES (?,?,?,?,?,?,?) "
@@ -629,7 +648,7 @@ class ReferralPoller:
         report = self.report['upgrader']
         report.update(started_at=int(time.time()), running=True, checked=0, total=0, requests=0,
                       hits_429=0, published=0, failed=0, saved_requests=0, cycle_error=None,
-                      profiles_ok=0, profiles_checked=0, profiles_total=0)
+                      profiles_ok=0, profiles_checked=0, profiles_total=0, issues={})
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             await self.refresh_sitemap(session)
             rows = await asyncio.to_thread(self._targets, 'upgrader')
@@ -660,6 +679,8 @@ class ReferralPoller:
                 report['published'] += await self._deliver_events(events)
                 report['checked'] += 1
                 report['failed'] += int(error is not None)
+                if error is not None and len(report['issues']) < 60:
+                    report['issues'][target.kind+'/'+target.key] = self.error_label(error)
                 report['remaining_429'] += int(str(error) == 'HTTP 429') - int(row[8] == 'HTTP 429')
                 if target.kind == 'profile':
                     report['profiles_checked'] += 1
@@ -678,7 +699,10 @@ class ReferralPoller:
             return await self._poll_upgrader()
         poll_started = time.monotonic()
         rows = await asyncio.to_thread(self._targets, 'caser')
-        self.report.update(started_at=int(time.time()), total=len(rows), checked=0, running=True)
+        self.report.update(started_at=int(time.time()), total=len(rows), checked=0, running=True,
+                           caser_profiles=sum(row[2]=='profile' for row in rows),
+                           caser_wheels=sum(row[2]=='wheel' for row in rows),
+                           retired_present=sum(row[5] in RETIRED_CASER for row in rows))
         if not rows:
             self.report.update(running=False, active={}, errors={}, seconds=0, finished_at=int(time.time()))
             return 0
@@ -736,7 +760,32 @@ class ReferralPoller:
                 log.exception("referral poll cycle failed on %s", site)
             await asyncio.sleep(max(1, interval - (time.monotonic() - started)))
 
+    async def _review_profiles(self):
+        # Discovery is optional. It cannot register users or enqueue posts.
+        if not CASER_CANDIDATES_PATH.exists():
+            return
+        report = self.report['caser_review'] = {}
+        try:
+            from caser_discovery import discover
+            candidates = json.loads(CASER_CANDIDATES_PATH.read_text(encoding='utf8'))
+            known = {row[5] for row in await asyncio.to_thread(self._targets, 'caser')}
+            names = [s for s in candidates if s not in known and s not in RETIRED_CASER]
+            async with aiohttp.ClientSession(timeout=self.timeout) as session:
+                async def read(path):
+                    # Yield to normal monitoring and stop on access/rate errors.
+                    while self.report.get('running'):
+                        await asyncio.sleep(1)
+                    async with session.get(f'{CASER_API_BASE}/api/w/{path}',
+                                           headers={'Accept':'application/json'}) as response:
+                        if response.status != 200:
+                            raise RuntimeError(f'HTTP {response.status}')
+                        return await response.json(content_type=None)
+                await discover(self.db_path, names, read, report)
+        except Exception as exc:
+            report['stopped'] = self.error_label(exc)
+            log.warning('Caser profile review stopped: %s', report['stopped'])
+
     async def run(self):
         self.initialize()
         await asyncio.gather(self._run_site('upgrader', self.interval),
-                             self._run_site('caser', self.caser_interval))
+                             self._run_site('caser', self.caser_interval), self._review_profiles())

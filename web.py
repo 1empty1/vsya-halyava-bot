@@ -226,8 +226,9 @@ async def cleanup(app):
     if 'traffic_worker' in app:
         app['traffic_worker'].cancel()
         await asyncio.gather(app['traffic_worker'], return_exceptions=True)
-        traffic.update()
-        app['store'].set('traffic_v1', json.dumps(traffic.report()))
+        # The replacement can already have restored our last checkpoint.
+        # Leave periodic egress estimates to traffic.monitor. A final sample
+        # alone must not advance the outgoing bot's database revision.
     if app.get('admin_worker'):
         app['admin_worker'].cancel()
         await asyncio.gather(app['admin_worker'], return_exceptions=True)
@@ -244,14 +245,15 @@ async def cleanup(app):
     if persist_worker:
         persist_worker.cancel()
         await asyncio.gather(persist_worker, return_exceptions=True)
-    if 'store' in app:
-        try:
+    try:
+        if 'store' in app:
             await app['checkpoint'].save(app['store'])
-        finally:
+    finally:
+        if 'store' in app:
             app['store'].db.close()
-    await app['session'].close()
-    if 'snapshot_db' in app:
-        await asyncio.to_thread(app['snapshot_db'].close)
+        await app['session'].close()
+        if 'snapshot_db' in app:
+            await asyncio.to_thread(app['snapshot_db'].close)
 
 def make_app():
     app = web.Application(client_max_size=1024*1024)

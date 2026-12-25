@@ -30,6 +30,119 @@ class MemoryRows:
         self.version = revision
 
 
+class VersionedRows(MemoryRows):
+    """Model the PostgreSQL compare-and-swap including ambiguous commits."""
+    def commit_rows(self, name, previous, revision, updates, deleted):
+        if getattr(self, 'version', None) == revision:
+            return
+        if getattr(self, 'version', None) != previous:
+            from incremental import ConcurrentWriter
+            raise ConcurrentWriter('Concurrent state writer detected')
+        super().commit_rows(name, previous, revision, updates, deleted)
+
+
+class OverlapTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, STATE_ENCRYPTION_KEY=Fernet.generate_key().decode()))
+        self.root = Path(directory)
+        self.remote = VersionedRows()
+        self.old = Store(self.root/'old.db')
+        self.addCleanup(self.old.db.close)
+        self.old.set('traffic_v1', 'initial report')
+        self.old.ensure_user(10)
+        self.older = RowCheckpoint(self.remote)
+        await self.older.save(self.old)
+        self.newer = RowCheckpoint(self.remote)
+        await self.newer.restore(self.root/'new.db')
+        self.new = Store(self.root/'new.db')
+        self.addCleanup(self.new.db.close)
+
+    async def test_shutdown_counter_replaced_row_id_does_not_break_new_bot(self):
+        self.old.set('traffic_v1', 'shutdown report')
+        await self.older.save(self.old)
+        # Both processes can pick the same new rowid for different meta keys.
+        self.new.set('offset', '112')
+        self.new.set('traffic_v1', 'current report')
+        self.new.toggle(10, 'caser')
+        await self.newer.save(self.new)
+        self.new.ensure_user(20)
+        await self.newer.save(self.new)
+        await RowCheckpoint(self.remote).restore(self.root/'check.db')
+        check = Store(self.root/'check.db')
+        self.addCleanup(check.db.close)
+        self.assertEqual(check.get('traffic_v1'), 'current report')
+        self.assertEqual(check.get('offset'), '112')
+        self.assertEqual(check.preferences(10), {'caser'})
+        self.assertEqual(check.db.execute("SELECT count(*) FROM users").fetchone()[0], 2)
+
+    async def test_mixed_writer_changes_remain_protected(self):
+        self.old.set('traffic_v1', 'shutdown report')
+        self.old.set_banned(10, True)
+        await self.older.save(self.old)
+        self.new.set('traffic_v1', 'current report')
+        self.new.toggle(10, 'caser')
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, 'Concurrent state writer'):
+                await self.newer.save(self.new)
+        self.assertEqual(self.remote.version, self.older.version)
+        self.assertIsNotNone(self.newer.pending)
+
+    async def test_scanner_never_rebases(self):
+        self.remote = VersionedRows()
+        scanner = RowCheckpoint(self.remote, 'scanner')
+        await scanner.save(self.old)
+        replacement = RowCheckpoint(self.remote, 'scanner')
+        await replacement.restore(self.root/'replacement.db')
+        self.old.set('traffic_v1', 'shutdown report')
+        await scanner.save(self.old)
+        self.new.set('traffic_v1', 'current report')
+        with self.assertRaisesRegex(RuntimeError, 'Concurrent state writer'):
+            await replacement.save(self.new)
+        self.assertEqual(self.remote.version, scanner.version)
+
+    async def test_new_writer_between_read_and_retry_is_not_overwritten(self):
+        from incremental import read_cache
+        self.old.set('traffic_v1', 'shutdown report')
+        await self.older.save(self.old)
+        before = self.remote.read_rows('bot')
+        self.old.set_banned(10, True)
+        with sqlite3.connect(self.old.path) as copy:
+            later = read_cache(copy)
+        copy.close()
+
+        def write_after_read(name):
+            self.older.sync(later)
+            return before
+
+        self.new.set('offset', '112')
+        with patch.object(self.remote, 'read_rows', side_effect=write_after_read):
+            with self.assertRaisesRegex(RuntimeError, 'Concurrent state writer'):
+                await self.newer.save(self.new)
+        with self.assertRaisesRegex(RuntimeError, 'Concurrent state writer'):
+            await self.newer.save(self.new)
+        self.assertEqual(self.remote.version, self.older.version)
+        self.assertEqual(self.newer.decode_rows(self.remote.data), later)
+
+    async def test_lost_ack_on_reconciliation_retries_same_revision(self):
+        self.old.set('traffic_v1', 'shutdown report')
+        await self.older.save(self.old)
+        commit = self.remote.commit_rows
+
+        def lose_ack(*args):
+            commit(*args)
+            raise ConnectionError('ack lost')
+
+        self.new.set('offset', '112')
+        with patch.object(self.remote, 'commit_rows', side_effect=lose_ack):
+            with self.assertRaises(ConnectionError):
+                await self.newer.save(self.new)
+        committed = self.remote.version
+        await self.newer.save(self.new)
+        self.assertEqual(self.newer.version, committed)
+        self.assertIsNone(self.newer.pending)
+
+
 class Changes(unittest.IsolatedAsyncioTestCase):
     async def test_partial_write_retry_delete_and_restore(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())

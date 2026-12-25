@@ -106,3 +106,79 @@ class Videos(unittest.IsolatedAsyncioTestCase):
             await self.monitor.cycle()
         self.send.assert_awaited_once()
         self.assertEqual(self.monitor.status['youtube_last_scan'],{'ok':1,'failed':1})
+
+    def uploads(self, channel='test', age='1 hour ago'):
+        data = json.loads(page().decode().split(' = ')[1][:-1])
+        data['metadata'] = {'channelMetadataRenderer':{'externalId':channel}}
+        tab = data['contents']['twoColumnBrowseResultsRenderer']['tabs'][0]['tabRenderer']
+        model = tab['content']['richGridRenderer']['contents'][0]['richItemRenderer']['content']['lockupViewModel']
+        parts = [{'metadataParts':[{'accessibilityLabel':age}]}]
+        model['metadata'] = {'lockupMetadataViewModel': {'metadata': {'contentMetadataViewModel': {'metadataRows':parts}}}}
+        return ('var ytInitialData = '+json.dumps(data)+';').encode()
+
+    def watch(self, channel='test', age=60, live=False):
+        date = datetime.fromtimestamp(time.time()-age, timezone.utc).isoformat()
+        data = {'videoDetails':{'channelId':channel,'videoId':VIDEO,'isLiveContent':live,
+                                'shortDescription':CA.replace('.gg','.new')+' '+UP},
+                'microformat':{'playerMicroformatRenderer':{'publishDate':date}}}
+        return ('var ytInitialPlayerResponse = '+json.dumps(data)+';').encode()
+
+    def unavailable(self, status=503):
+        err=RuntimeError('HTTP unavailable')
+        err.status=status
+        return err
+
+    async def test_public_fallback_confirms_video_identity_and_dedupes(self):
+        self.monitor.read = AsyncMock(side_effect=[self.unavailable(), (self.uploads(),{}), (self.watch(),{}),
+                                                  self.unavailable(), (self.uploads(),{})])
+        for _ in range(2):
+            self.assertTrue(await self.monitor.check('test','A & B'))
+            await self.monitor.deliver()
+        self.assertEqual(self.send.await_count,2)
+        self.assertTrue(any('raffles.caser.new' in call.args[0] for call in self.send.await_args_list))
+        self.assertEqual(self.monitor.read.await_count,5)
+
+    async def test_unverified_watch_pages_and_channel_fail_closed(self):
+        for channel, watch in [('other', self.watch()), ('test', self.watch('other')), ('test', b'blocked')]:
+            self.monitor.read = AsyncMock(side_effect=[self.unavailable(), (self.uploads(channel),{}), (watch,{})])
+            self.assertFalse(await self.monitor.check('test','Author'))
+        for watch in [self.watch(age=90000), self.watch(live=True)]:
+            self.monitor.read = AsyncMock(side_effect=[self.unavailable(),(self.uploads(),{}),(watch,{})])
+            await self.monitor.check('test','Author')
+        await self.monitor.deliver()
+        self.send.assert_not_awaited()
+
+    async def test_old_uploads_need_no_watch_page_and_429_never_falls_back(self):
+        self.monitor.read = AsyncMock(side_effect=[self.unavailable(), (self.uploads(age='2 days ago'),{})])
+        self.assertTrue(await self.monitor.check('test','Author'))
+        self.assertEqual(self.monitor.read.await_count,2)
+        self.monitor.read = AsyncMock(side_effect=self.unavailable(429))
+        self.assertFalse(await self.monitor.check('test','Author'))
+        self.assertGreater(self.monitor.pause_until,time.monotonic())
+        self.monitor.read.assert_awaited_once()
+
+    async def test_recovered_retries_update_channel_counts(self):
+        self.monitor.read = AsyncMock(side_effect=[TimeoutError(),(xml(''),{})])
+        with patch.object(yt, 'CHANNELS', {'test':'Author'}):
+            await self.monitor.cycle()
+            self.assertEqual(self.monitor.status['youtube_last_scan'], {'ok':0,'failed':1})
+            self.monitor.retry['test'] = (1,0)
+            await self.monitor.retry_failed(time.monotonic()+5)
+            self.assertEqual(self.monitor.status['youtube_last_scan'], {'ok':1,'failed':0})
+            self.assertEqual(self.monitor.status['youtube_errors'], {})
+
+    async def test_removed_channels_wait_until_the_next_full_scan(self):
+        message = {'alertRenderer': {'type': 'ERROR', 'text': {'simpleText': 'This channel has been terminated.'}}}
+        removed = ('var ytInitialData = '+json.dumps({'alerts':[message]})).encode()
+        self.monitor.read = AsyncMock(side_effect=[self.unavailable(), (removed,{})])
+        self.assertFalse(await self.monitor.check('test','Author'))
+        self.assertNotIn('test', self.monitor.retry)
+        self.assertEqual(self.monitor.outcomes['test'], 'UnavailableChannel')
+
+    async def test_global_pause_resumes_at_next_channel(self):
+        self.monitor.read = AsyncMock(side_effect=[self.unavailable(429),(xml(''),{}),self.unavailable(429)])
+        with patch.object(yt, 'CHANNELS', {'blocked':'B', 'test':'A'}):
+            await self.monitor.cycle()
+            self.monitor.pause_until = 0
+            await self.monitor.cycle()
+        self.assertEqual(self.monitor.outcomes['test'], 'feed')

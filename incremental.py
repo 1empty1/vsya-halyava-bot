@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import uuid
@@ -15,6 +16,9 @@ from psycopg2.extras import execute_values
 
 from bandwidth import traffic
 
+
+class ConcurrentWriter(RuntimeError):
+    """The checkpoint revision no longer belongs to this SQLite copy."""
 
 
 def encode_blob(value):
@@ -101,6 +105,11 @@ class RowCheckpoint:
                 self.sync(read_cache(db))
             return
         version, rows = state
+        data = self.decode_rows(rows)
+        rebuild(path, data)
+        self.version, self.previous = version, data
+
+    def decode_rows(self, rows):
         data = {}
         for key, payload in rows.items():
             raw = zlib.decompress(self.cipher.decrypt(payload))
@@ -108,28 +117,65 @@ class RowCheckpoint:
             if self.row_key(table, rowid) != key:
                 raise RuntimeError('Invalid state row identity')
             data[table, rowid] = tuple(values) if table else tuple(map(tuple, values))
-        rebuild(path, data)
-        self.version, self.previous = version, data
+        return data
+
+    def traffic_only_change(self, latest):
+        # Store.set uses INSERT OR REPLACE. The same meta key can therefore
+        # move between rowids while a rolling deployment is switching over.
+        changed = False
+        for key in self.previous.keys() | latest.keys():
+            old, new = self.previous.get(key), latest.get(key)
+            if old == new:
+                continue
+            if key[0] != 'meta' or any(row is not None and row[0] != 'traffic_v1'
+                                        for row in (old, new)):
+                return False
+            changed = True
+        return changed
 
     async def restore(self, path):
         await asyncio.to_thread(self.restore_sync, path)
 
     def flush(self):
         revision, current, updates, removed = self.pending
-        self.database.commit_rows(self.name, self.version, revision, updates, removed)
+        try:
+            self.database.commit_rows(self.name, self.version, revision, updates, removed)
+        except ConcurrentWriter:
+            if self.name != 'bot' or self.version is None:
+                raise
+            # A previous release may have saved its final egress estimate
+            # after this process restored. Verify every other encrypted row
+            # before rebuilding the delta against that exact revision.
+            state = self.database.read_rows(self.name)
+            if not state:
+                raise
+            version, rows = state
+            latest = self.decode_rows(rows)
+            if not self.traffic_only_change(latest):
+                raise
+            updates, removed = self.delta(latest, current)
+            self.previous, self.version = latest, version
+            self.pending = (revision, current, updates, removed)
+            # Keep the same CAS and idempotency checks even on this retry.
+            self.database.commit_rows(self.name, version, revision, updates, removed)
+            logging.getLogger('halyava').info('Bot checkpoint reconciled a traffic-only revision')
         self.previous, self.version = current, revision
         self.pending = None
+
+    def delta(self, previous, current):
+        updates = {}
+        for identity, values in current.items():
+            if previous.get(identity) == values:
+                continue
+            raw = json.dumps([*identity, values], default=encode_blob, separators=(',', ':')).encode()
+            updates[self.row_key(*identity)] = self.cipher.encrypt(zlib.compress(raw, 3))
+        removed = [self.row_key(*identity) for identity in previous.keys() - current.keys()]
+        return updates, removed
 
     def sync(self, current):
         if self.pending:
             self.flush()
-        updates = {}
-        for identity, values in current.items():
-            if self.previous.get(identity) == values:
-                continue
-            raw = json.dumps([*identity, values], default=encode_blob, separators=(',', ':')).encode()
-            updates[self.row_key(*identity)] = self.cipher.encrypt(zlib.compress(raw, 3))
-        removed = [self.row_key(*identity) for identity in self.previous.keys() - current.keys()]
+        updates, removed = self.delta(self.previous, current)
         if updates or removed:
             self.pending = (uuid.uuid4().hex, current, updates, removed)
             self.flush()
@@ -206,7 +252,7 @@ class PostgresRows:
             if head and head[0] == revision:
                 return  # Connection lost after a successful COMMIT.
             if (head and head[0]) != previous:
-                raise RuntimeError('Concurrent state writer detected')
+                raise ConcurrentWriter('Concurrent state writer detected')
             if deleted:
                 cur.execute('DELETE FROM halyava_rows WHERE name=%s AND row_key=ANY(%s)', (name, deleted))
             if updates:

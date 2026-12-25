@@ -43,6 +43,13 @@ def youtube_card(status):
             lines.append(f'Не проверено · {skipped}')
     else:
         lines.append('Первая проверка ещё не завершена')
+    if status.get('youtube_fallback_ok'):
+        lines.append(f"Через вкладку «Видео» · {status['youtube_fallback_ok']}")
+    if status.get('youtube_errors'):
+        reasons = {'UnavailableChannel': 'канал недоступен', 'ValueError': 'нет подтверждения',
+                   'TimeoutError': 'тайм-аут'}
+        lines.append(' · '.join(f'{escape(reasons.get(key,key))} ×{n}'
+                                for key,n in sorted(status['youtube_errors'].items())))
     if status.get('youtube_retries'):
         lines.append(f"Ожидают повторной проверки · {status['youtube_retries']}")
     return card('▶️ YouTube', *lines)

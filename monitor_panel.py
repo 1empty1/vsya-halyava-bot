@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timedelta
 from html import escape
 
-from referral_poller import CASER_PUBLIC_BASE, ReferralPoller, parse_target_url
+from referral_poller import CASER_PUBLIC_BASE, RETIRED_CASER, ReferralPoller, parse_target_url
 from scanner_stats import MSK, summary
 
 FILTERS = {'all': 'Все', 'errors': 'Ошибки', 'paused': 'На паузе', 'active': 'Активные'}
@@ -142,6 +142,8 @@ def add_profile(db, value):
                   (target.slug,)).fetchone():
         return 'Профиль уже в списке · ' + target.slug
     with db:
+        if profile.slug in RETIRED_CASER:
+            db.execute('UPDATE caser_retired SET restored=1 WHERE slug=?', (profile.slug,))
         ReferralPoller._insert_target(db, profile, seeded=True)
     return f'Добавлен {target.slug}. Первая проверка колеса и билетов пройдёт без рассылки.'
 

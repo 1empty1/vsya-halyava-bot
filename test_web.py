@@ -23,6 +23,43 @@ class FakeRequest:
 
 
 class WebhookReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_flushes_real_changes_without_forcing_traffic_revision(self):
+        from web import cleanup
+        from test_incremental import VersionedRows
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, STATE_ENCRYPTION_KEY=Fernet.generate_key().decode()):
+            store = Store(Path(directory) / 'bot.db')
+            remote = VersionedRows()
+            checkpoint = Checkpoints(remote)
+            store.set('traffic_v1', 'unchanged')
+            await checkpoint.save(store)
+            store.set('offset', 42)
+            app = {'store': store, 'checkpoint': checkpoint, 'session': AsyncMock(),
+                   'traffic_worker': asyncio.create_task(asyncio.sleep(10))}
+            await cleanup(app)
+            app['session'].close.assert_awaited_once()
+            await Checkpoints(remote).restore(Path(directory) / 'copy.db')
+            restored = Store(Path(directory) / 'copy.db')
+            try:
+                self.assertEqual(restored.get('traffic_v1'), 'unchanged')
+                self.assertEqual(restored.get('offset'), '42')
+            finally:
+                restored.db.close()
+
+    async def test_cleanup_closes_connections_after_real_conflict(self):
+        from web import cleanup
+        from unittest.mock import MagicMock
+        from incremental import ConcurrentWriter
+        app = {'store': MagicMock(), 'checkpoint': AsyncMock(),
+               'session': AsyncMock(), 'snapshot_db': MagicMock()}
+        app['checkpoint'].save.side_effect = ConcurrentWriter('conflict')
+        with self.assertRaises(ConcurrentWriter):
+            await cleanup(app)
+        app['store'].db.close.assert_called_once()
+        app['session'].close.assert_awaited_once()
+        app['snapshot_db'].close.assert_called_once()
+
     async def test_background_save_does_not_hold_command_lock(self):
         entered = asyncio.Event()
         release = asyncio.Event()

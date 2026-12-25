@@ -1,5 +1,6 @@
 """Public upload feeds. Only confirmed regular videos can publish raffle IDs."""
 import asyncio
+from collections import Counter
 from bandwidth import traffic
 import json
 import logging
@@ -15,7 +16,7 @@ import scanner_stats
 CHANNELS = json.loads(Path(__file__).with_name('youtube_channels.json').read_text(encoding='utf8'))
 SITES = {
     'upgrader': {'best', 'pro', 'vip', 'life', 'new', 'is', 'art', 'gg'},
-    'caser': {'gg', 'one', 'to', 'pro', 'vip'},
+    'caser': {'gg', 'one', 'new', 'to', 'pro', 'vip'},
 }
 LINK = re.compile(
     r'(?<![\w.@/-])(?:https?://)?(raffles\.(upgrader|caser)\.([a-z]+)/'
@@ -51,26 +52,65 @@ def entries(xml, uid):
             yield published, video, link
 
 
-def regular_ids(html):
-    # Restrict detection to the selected Videos tab. Never use recommendations.
+class UnavailableChannel(ValueError):
+    """The public channel page explicitly reports that the channel was removed."""
+
+
+def uploads(html, uid=None):
+    # Only the selected Videos tab is authoritative, never recommendations.
     data = json.JSONDecoder().raw_decode(html.split('var ytInitialData = ', 1)[1])[0]
+    for item in data.get('alerts', []):
+        alert = item.get('alertRenderer', {})
+        label = alert.get('text', {}).get('simpleText', '').lower()
+        if alert.get('type') == 'ERROR' and ('terminated' in label or 'channel has been removed' in label):
+            raise UnavailableChannel()
+    if uid and data.get('metadata', {}).get('channelMetadataRenderer', {}).get('externalId') != uid:
+        raise ValueError('Unexpected channel page')
     tabs = data['contents']['twoColumnBrowseResultsRenderer']['tabs']
     for tab in tabs:
         view = tab.get('tabRenderer', {})
         path = view.get('endpoint', {}).get('commandMetadata', {}).get('webCommandMetadata', {}).get('url', '')
-        if view.get('selected') and path.endswith('/videos'):
-            ids = set()
-            for row in view['content']['richGridRenderer']['contents']:
-                item = row.get('richItemRenderer', {}).get('content', {})
-                video = item.get('videoRenderer', {}).get('videoId')
-                model = item.get('lockupViewModel', {})
-                if model.get('contentType') == 'LOCKUP_CONTENT_TYPE_VIDEO':
-                    video = model.get('contentId')
-                if video:
-                    ids.add(video)
-            if ids:
-                return ids
+        if not view.get('selected') or not path.endswith('/videos'):
+            continue
+        videos = {}
+        for row in view['content']['richGridRenderer']['contents']:
+            item = row.get('richItemRenderer', {}).get('content', {})
+            classic = item.get('videoRenderer', {})
+            video = classic.get('videoId')
+            labels = [classic.get('publishedTimeText', {}).get('simpleText', '')]
+            model = item.get('lockupViewModel', {})
+            if model.get('contentType') == 'LOCKUP_CONTENT_TYPE_VIDEO':
+                video = model.get('contentId')
+                metadata = model.get('metadata', {}).get('lockupMetadataViewModel', {}).get('metadata', {})
+                for group in metadata.get('contentMetadataViewModel', {}).get('metadataRows', []):
+                    for part in group.get('metadataParts', []):
+                        labels.extend([part.get('accessibilityLabel', ''), part.get('text', {}).get('content', '')])
+            if video and re.fullmatch(r'[\w-]{11}', video, re.ASCII):
+                # Do not infer publication time from relative labels. They can only
+                # rule out old uploads. The watch page supplies the exact time.
+                videos[video] = not any(re.fullmatch(
+                    r'[1-9]\d*\s*(?:days?|weeks?|months?|years?|d|w|mo|y) ago', text or '', re.I)
+                    for text in labels)
+        if videos:
+            return videos
     raise ValueError('Cannot verify regular uploads')
+
+
+def regular_ids(html):
+    return set(uploads(html))
+
+
+def watch_description(html, uid, video):
+    data = json.JSONDecoder().raw_decode(html.split('var ytInitialPlayerResponse = ', 1)[1])[0]
+    details = data['videoDetails']
+    if details.get('channelId') != uid or details.get('videoId') != video:
+        raise ValueError('Unexpected video')
+    if details.get('isLiveContent') or details.get('isUpcoming'):
+        return None
+    stamp = datetime.fromisoformat(data['microformat']['playerMicroformatRenderer']['publishDate'])
+    if stamp.tzinfo is None or not isinstance(details.get('shortDescription'), str):
+        raise ValueError('Incomplete public video metadata')
+    return stamp.timestamp(), list(raffles(details['shortDescription']))
 
 
 def init(db):
@@ -104,6 +144,10 @@ class Monitor:
         self.persist, self.status = persist, status
         self.start = init(db)
         self.cache = {}
+        self.watch_cache = {}
+        self.outcomes = {}
+        self.cursor = 0
+        self.feed_errors = Counter()
         status.update(youtube_channels=len(CHANNELS), youtube_interval=INTERVAL)
 
     async def read(self, url, headers):
@@ -114,9 +158,49 @@ class Monitor:
             body = await r.read()
             return body, {'If-None-Match': r.headers['ETag']} if r.headers.get('ETag') else {}
 
+    async def scan_public(self, uid, author):
+        # Keep this public fallback sequential. Never use it after access denials
+        # or rate limits. Reject uncertain pages instead of treating them as empty.
+        page, _ = await self.read('https://www.youtube.com/channel/'+uid+'/videos?hl=en',
+                                  {'Accept-Language': 'en-US,en;q=0.9'})
+        videos = await asyncio.to_thread(uploads, page.decode('utf8'), uid)
+        now = time.time()
+        checked = 0
+        for video, recent in videos.items():
+            if not recent or self.watch_cache.get((uid, video), 0) > now:
+                continue
+            if checked >= 12:
+                raise ValueError('Too many unverified uploads')
+            checked += 1
+            await asyncio.sleep(.3)
+            page, _ = await self.read('https://www.youtube.com/watch?v='+video+'&hl=en', {})
+            info = await asyncio.to_thread(watch_description, page.decode('utf8'), uid, video)
+            if info:
+                published, links = info
+                if published > now:
+                    continue
+                if published < now-86400:
+                    self.watch_cache[uid, video] = now + 86400
+                    continue
+                state = 'pending' if published > self.start else 'old'
+                with self.db:
+                    for site, code, url in links:
+                        self.db.execute("INSERT OR IGNORE INTO yt_raffles VALUES(?,?,?,?,?,?)",
+                                        (site, code, state, video, url, author))
+            # Refresh recent descriptions periodically in case the author edits.
+            self.watch_cache[uid, video] = now + 1800
+        return 'public'
+
     async def scan(self, uid, author):
-        body, headers = await self.read('https://www.youtube.com/feeds/videos.xml?channel_id='+uid,
-                                        self.cache.get(uid, {}))
+        try:
+            body, headers = await self.read('https://www.youtube.com/feeds/videos.xml?channel_id='+uid,
+                                            self.cache.get(uid, {}))
+        except Exception as exc:
+            status = getattr(exc, 'status', None)
+            self.feed_errors[str(status or type(exc).__name__)] += 1
+            if status not in (500, 502, 503, 504):
+                raise
+            return await self.scan_public(uid, author)
         if body is None:
             return
         candidates = []
@@ -162,12 +246,21 @@ class Monitor:
             await self.persist()
             log.info('YouTube %s %s %s video=%s', 'queued' if self.outbox else 'delivered', site, code, video)
 
+    def snapshot(self):
+        failed = Counter(v for v in self.outcomes.values() if v not in ('feed', 'public'))
+        counts = {'ok': len(self.outcomes)-sum(failed.values()), 'failed': sum(failed.values())}
+        self.status.update(youtube_scan=counts, youtube_retries=len(self.retry),
+                           youtube_fallback_ok=sum(v == 'public' for v in self.outcomes.values()),
+                           youtube_errors=dict(failed), youtube_feed_errors=dict(self.feed_errors))
+        return counts
+
     async def check(self, uid, author):
         try:
-            await self.scan(uid, author)
+            result = await self.scan(uid, author)
         except Exception as exc:
             status = getattr(exc, 'status', None)
-            if status in (404, 410):
+            self.outcomes[uid] = str(status or type(exc).__name__)
+            if status in (404, 410) or isinstance(exc, UnavailableChannel):
                 self.retry.pop(uid, None)
             else:
                 attempt = self.retry.get(uid, (0, 0))[0] + 1
@@ -181,6 +274,7 @@ class Monitor:
                 log.warning('YouTube check %s failed: %s %s', uid, type(exc).__name__, status)
             return False
         self.retry.pop(uid, None)
+        self.outcomes[uid] = result or 'feed'
         return True
 
     async def pending(self):
@@ -189,23 +283,29 @@ class Monitor:
             await self.deliver()
 
     async def cycle(self):
-        counts = {'ok': 0, 'failed': 0}
-        self.status['youtube_scan'] = counts
-        for uid, author in CHANNELS.items():
+        self.outcomes.clear()
+        self.feed_errors.clear()
+        self.watch_cache = {key: due for key, due in self.watch_cache.items() if due > time.time()}
+        self.snapshot()
+        channels = list(CHANNELS.items())
+        # A global pause must not permanently starve channels at the end.
+        for _ in channels:
             if time.monotonic() < self.pause_until:
                 break
-            if await self.check(uid, author):
-                counts['ok'] += 1
-            else:
-                counts['failed'] += 1
+            uid, author = channels[self.cursor % len(channels)]
+            self.cursor = (self.cursor + 1) % len(channels)
+            await self.check(uid, author)
+            self.snapshot()
             await self.pending()
             await asyncio.sleep(.3)
         await self.pending()
         await self.persist()
         totals = dict(self.db.execute('SELECT state, count(*) FROM yt_raffles GROUP BY state'))
+        counts = self.snapshot()
         self.status.update(youtube_checked_at=int(time.time()), youtube_last_scan=counts,
                            youtube_retries=len(self.retry), youtube_raffles=totals)
-        log.info('YouTube scan %s', counts)
+        log.info('YouTube scan %s public=%s remaining=%s feed_errors=%s', counts,
+                 self.status['youtube_fallback_ok'], self.status['youtube_errors'], dict(self.feed_errors))
 
     async def retry_failed(self, deadline):
         # Limit retries to one extra full sweep during a service-wide outage.
@@ -222,7 +322,7 @@ class Monitor:
                 if when <= now:
                     budget -= 1
                     await self.check(uid, CHANNELS[uid])
-                    self.status['youtube_retries'] = len(self.retry)
+                    self.status['youtube_last_scan'] = self.snapshot()
                     await self.pending()
                     await asyncio.sleep(.3)
 

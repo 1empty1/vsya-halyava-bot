@@ -371,6 +371,63 @@ class ReferralPollerTests(unittest.TestCase):
             self.assertEqual(result,(1,'HTTP 429'))
         self.assertEqual(poller.report['upgrader']['remaining_429'],1)
 
+    def test_remove_only_confirmed_caser_addresses_without_losing_history(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        with closing(poller._connect()) as db:
+            # Model a legacy snapshot predating the exclusions.
+            db.execute('DELETE FROM caser_retired')
+            for slug in ('sheva', 'closetapehttps', 'closetape', 'sheva2'):
+                url = f'https://raffles.caser.gg/{slug}/r/ABC123'
+                db.execute("INSERT INTO raffles(site,raffle_url,raffle_id) VALUES('caser',?,?)", (url,slug))
+                poller._insert_target(db, parse_target_url(url))
+            db.execute("INSERT INTO referral_targets(site,kind,slug,target_key,target_url) VALUES('upgrader','profile','sheva','sheva','ok')")
+            db.commit()
+        fresh = ReferralPoller(self.path,None,None)
+        fresh.initialize()
+        fresh.register_url('https://raffles.caser.new/closetapehttps')
+        with closing(fresh._connect()) as db:
+            self.assertEqual({r[0] for r in db.execute("SELECT slug FROM referral_targets WHERE site='caser'")},
+                             {'sheva2','closetape'})
+            self.assertEqual(db.execute('SELECT count(*) FROM referral_seen').fetchone()[0],4)
+            self.assertEqual(db.execute("SELECT count(*) FROM referral_targets WHERE site='upgrader'").fetchone()[0],1)
+
+    def test_discovery_validates_actual_raffles_and_resumes_without_reposting(self):
+        from caser_discovery import discover
+        calls = []
+        async def read(url):
+            calls.append(url)
+            if 'unknown' in url:
+                raise LookupError('HTTP 404')
+            if 'empty' in url:
+                return {'raffle':None} if url.endswith('/state') else {'current':None}
+            if 'wrong' in url:
+                return {'error':'upstream'}
+            return {'raffle':self.wheel()} if url.endswith('/state') else {'current': self.wheel(code='TICKET')}
+        poller = ReferralPoller(self.path,None,None)
+        poller.initialize()
+        report = {}
+        for _ in range(2):
+            asyncio.run(discover(self.path, ['good','empty','unknown','wrong','good','../bad'],
+                                 read, report, delay=0))
+        self.assertEqual(report['found']['good']['wheel']['code'], 'USP8KC')
+        self.assertEqual(report['found']['good']['ticket']['code'], 'TICKET')
+        self.assertNotIn('empty', report['found'])
+        self.assertEqual(report['missing'], 1)
+        self.assertEqual(report['failed'], 1)
+        self.assertEqual(calls.count('good/state'), 1)
+        with closing(poller._connect()) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM referral_targets').fetchone()[0],0)
+
+    def test_discovery_stops_on_access_or_rate_limits(self):
+        from caser_discovery import discover
+        for status in (403,429):
+            read = AsyncMock(side_effect=RuntimeError(f'HTTP {status}'))
+            report = {}
+            asyncio.run(discover(self.path, ['host1','host2'],read, report, delay=0))
+            self.assertEqual(read.await_count,1)
+            self.assertEqual(report['stopped'],f'HTTP {status}')
+
     def test_wheel_changes_receive_distinct_personal_delivery_keys(self):
         personal = []
         poller = ReferralPoller(self.path, None, None,
