@@ -1,9 +1,13 @@
 import asyncio
+import copy
+from contextlib import closing
+import json
+from pathlib import Path
 import os
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from referral_poller import ReferralPoller, Target, extract_targets, parse_target_url
 
@@ -11,6 +15,9 @@ from referral_poller import ReferralPoller, Target, extract_targets, parse_targe
 class ReferralPollerTests(unittest.TestCase):
     def setUp(self):
         self.path = tempfile.mktemp(suffix=".sqlite3")
+        self.seed_patch = patch('referral_poller.CASER_PROFILES_PATH', Path(self.path + '.json'))
+        self.seed_patch.start()
+        self.addCleanup(self.seed_patch.stop)
         conn = sqlite3.connect(self.path)
         conn.execute(
             "CREATE TABLE raffles (id INTEGER PRIMARY KEY, channel TEXT, site TEXT, raffle_url TEXT, "
@@ -64,7 +71,8 @@ class ReferralPollerTests(unittest.TestCase):
         conn = sqlite3.connect(self.path)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM referral_seen").fetchone()[0], 1)
         self.assertEqual(conn.execute("SELECT published FROM referral_seen").fetchone()[0], 1)
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM referral_targets").fetchone()[0], 1)
+        self.assertEqual({r[0] for r in conn.execute("SELECT kind FROM referral_targets")},
+                         {'raffle', 'profile', 'wheel'})
         conn.close()
 
     def test_first_profile_poll_is_baseline_and_new_code_is_notified(self):
@@ -126,6 +134,158 @@ class ReferralPollerTests(unittest.TestCase):
         asyncio.run(poller._publish(event))
         poller.tg_client.send_message.assert_not_awaited()
         self.assertEqual(personal[0][1], {'upgrader'})
+
+    def wheel(self, **changes):
+        # Public /api/w/csr/state response, with player data omitted.
+        item = {'code': 'USP8KC', 'title': None, 'status': 'active',
+                'skin': {'name': 'Stiletto Knife | Doppler Phase 1 (Factory New)',
+                         'image': '/skin/7993045525', 'price': 48307},
+                'created_at': '2026-11-05T11:32:04.091167+00:00',
+                'prize': {'count': 1, 'index': 1, 'source': 'balance'},
+                'finish_mode': 'manual', 'ends_at': None, 'entry': 'promo',
+                'min_deposit': None, 'promo': 'CSR'}
+        item.update(changes)
+        return item
+
+    def test_profile_registration_also_monitors_wheel_without_resetting_baseline(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        poller.register_url('https://raffles.caser.gg/csr/r/ABC123', seeded=True)
+        with closing(sqlite3.connect(self.path)) as conn:
+            rows = conn.execute("SELECT kind FROM referral_targets WHERE slug='csr'").fetchall()
+        self.assertEqual({r[0] for r in rows}, {'raffle', 'profile', 'wheel'})
+        target = Target('caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        poller._set_target_state(target)
+        poller.register_url('https://raffles.caser.gg/csr', seeded=True)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT seeded FROM referral_targets WHERE kind='wheel' AND slug='csr'").fetchone()[0], 0)
+
+    def test_wheel_fetches_state_independently_of_ticket_draws(self):
+        poller = ReferralPoller(self.path, None, None)
+        expected = self.wheel()
+        async def request(session, url):
+            if url.endswith('/api/w/csr/state'):
+                return {'raffle': expected, 'ready': True, 'history': []}
+            raise AssertionError('Wheel must use the state endpoint')
+        with patch.object(poller, '_request_json', side_effect=request):
+            result = asyncio.run(poller._poll_target(None, (1, 'caser', 'wheel', 'csr',
+                                      'https://raffles.caser.new/csr', 'csr', None, 0)))
+        self.assertIsNone(result[3])
+        self.assertEqual(result[1], [('csr', expected)])
+
+    def test_wheel_uses_profile_url_and_persists_deduplication(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        target = Target('caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        self.assertIsNone(poller._record(target, 'csr', self.wheel(), baseline=True))
+        item = self.wheel(code='NEW123')
+        event = poller._record(target, 'csr', item)
+        self.assertIsNotNone(event)
+        self.assertEqual(event['url'], 'https://raffles.caser.new/csr')
+        poller._mark_published(event['seen_id'])
+        restarted = ReferralPoller(self.path, None, None)
+        restarted.initialize()
+        self.assertIsNone(restarted._record(target, 'csr', item))
+
+    def test_wheel_ignores_price_participants_and_retries_failed_delivery(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        target = Target('caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        first = poller._record(target, 'csr', self.wheel())
+        changed = self.wheel()
+        changed['skin']['price'] = 50000
+        changed.update(participants=400, entries=400, deposits_sum=9999)
+        retry = poller._record(target, 'csr', changed)
+        self.assertEqual(retry['seen_id'], first['seen_id'])
+        poller._mark_published(first['seen_id'])
+        self.assertIsNone(poller._record(target, 'csr', changed))
+
+    def test_same_wheel_code_notifies_prize_change_but_tickets_do_not(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        wheel = Target('caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        ticket = Target('caser', 'profile', 'csr', wheel.url, 'csr')
+        item = self.wheel()
+        for target in (wheel, ticket):
+            poller._record(target, 'csr', item, baseline=True)
+        other = copy.deepcopy(item)
+        other['skin'] = {'name': 'Another Knife (Factory New)', 'image': '/skin/42', 'price': 100}
+        self.assertIsNotNone(poller._record(wheel, 'csr', other))
+        self.assertIsNone(poller._record(ticket, 'csr', other))
+
+    def test_wheel_repeated_skin_new_round_and_next_prize_are_distinct(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        target = Target('caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        poller._record(target, 'csr', self.wheel(), baseline=True)
+        self.assertIsNotNone(poller._record(target, 'csr', self.wheel(code='NEXT12')))
+        self.assertIsNotNone(poller._record(target, 'csr', self.wheel(prize={'count': 2, 'index': 2})))
+        self.assertIsNone(poller._record(target, 'csr', self.wheel(status='finished')))
+
+    def test_published_id_is_the_raffle_row_even_if_reservation_ids_differ(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        with closing(sqlite3.connect(self.path)) as conn:
+            for i in range(20):
+                conn.execute('INSERT INTO yt_raffles(site,code) VALUES(?,?)', ('caser', str(i)))
+            conn.commit()
+        target = Target('caser', 'profile', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        event = poller._record(target, 'csr', self.wheel())
+        poller._mark_published(event['seen_id'])
+        self.assertIsNone(poller._record(target, 'csr', self.wheel()))
+
+    def test_profile_seeds_merge_and_existing_profiles_gain_wheel_monitoring(self):
+        seed_path = Path(self.path + '.json')
+        self.addCleanup(lambda: seed_path.unlink(missing_ok=True))
+        seed_path.write_text(json.dumps(['csr', 'CSR', 'badbell', '../invalid']), encoding='utf8')
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        with closing(sqlite3.connect(self.path)) as conn:
+            rows = conn.execute("SELECT kind,slug FROM referral_targets WHERE site='caser'").fetchall()
+        self.assertEqual(set(rows), {('profile', 'csr'), ('wheel', 'csr'),
+                                     ('profile', 'badbell'), ('wheel', 'badbell')})
+
+    def test_wheel_malformed_response_does_not_clear_initial_baseline(self):
+        poller = ReferralPoller(self.path, None, None)
+        with patch.object(poller, '_request_json', new=AsyncMock(return_value={'error': 'Unavailable'})):
+            result = asyncio.run(poller._poll_target(None, (1, 'caser', 'wheel', 'csr',
+                                  'https://raffles.caser.new/csr', 'csr', None, 1)))
+        self.assertIsNotNone(result[3])
+
+    def test_wheel_changes_receive_distinct_personal_delivery_keys(self):
+        personal = []
+        poller = ReferralPoller(self.path, None, None,
+                                personal_enqueue=lambda body, categories, key: personal.append((body, key)))
+        poller.initialize()
+        target = Target('caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        for item in (self.wheel(), self.wheel(prize={'count': 2, 'index': 2})):
+            event = poller._record(target, 'csr', item)
+            asyncio.run(poller._publish(event))
+        self.assertEqual(len(personal), 2)
+        self.assertNotEqual(personal[0][1], personal[1][1])
+        self.assertIn('https://raffles.caser.new/csr', personal[0][0])
+        self.assertNotIn('/r/', personal[0][0])
+
+    def test_published_wheel_does_not_block_ticket_raffle_with_same_code(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        target = Target('caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        event = poller._record(target, 'csr', self.wheel())
+        poller._mark_published(event['seen_id'])
+        ticket = Target('caser', 'profile', 'csr', target.url, 'csr')
+        self.assertIsNotNone(poller._record(ticket, 'csr', self.wheel()))
+
+    def test_baseline_wheel_then_empty_page_keeps_new_round_notifications(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        poller.register_url('https://raffles.caser.new/csr')
+        target = Target('caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr')
+        row = (1, 'caser', 'wheel', 'csr', target.url, 'csr', None, 1)
+        self.assertEqual(poller._process_results([(row, (target, [('csr', self.wheel())], True, None))]), [])
+        row = (*row[:7], 0)
+        self.assertEqual(poller._process_results([(row, (target, [], True, None))]), [])
+        events = poller._process_results([(row, (target, [('csr', self.wheel(code='NEXT12'))], True, None))])
+        self.assertEqual(len(events), 1)
 
 
 if __name__ == "__main__":

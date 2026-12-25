@@ -8,6 +8,7 @@ of profile and raffle URLs and polls the public JSON endpoints directly.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from html import escape
 import json
 import logging
@@ -17,6 +18,7 @@ import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -27,6 +29,7 @@ UPGRADER_HOSTS = {"raffles.upgrader.vip", "raffles.upgrader.pro", "raffles.upgra
 CASER_HOSTS = {"raffles.caser.gg", "raffles.caser.one", "raffles.caser.new"}
 CASER_API_BASE = os.getenv("CASER_API_BASE", "https://raffles.caser.one").rstrip("/")
 CASER_PUBLIC_BASE = os.getenv("CASER_PUBLIC_BASE", "https://raffles.caser.new").rstrip("/")
+CASER_PROFILES_PATH = Path(__file__).with_name('caser_profiles.json')
 URL_PATTERN = re.compile(
     r"(?:https?://)?(?:raffles\.)?(?:upgrader\.(?:vip|pro|best)|caser\.(?:gg|one|new))\S+",
     re.IGNORECASE,
@@ -186,11 +189,23 @@ class ReferralPoller:
                 target = parse_target_url(raffle_url or "")
                 if target:
                     self._insert_target(conn, target, seeded=True)
+            # Upgrade restored databases and seed known public profile URLs.
+            slugs = {r[0] for r in conn.execute("SELECT DISTINCT slug FROM referral_targets WHERE site='caser'") if r[0]}
+            if CASER_PROFILES_PATH.exists():
+                slugs.update(json.loads(CASER_PROFILES_PATH.read_text(encoding='utf8')))
+            for slug in sorted(slugs):
+                if not isinstance(slug, str) or not re.fullmatch(r'[A-Za-z0-9_-]{2,80}', slug):
+                    continue
+                target = parse_target_url(f'{CASER_PUBLIC_BASE}/{slug}')
+                self._insert_target(conn, target, seeded=True)
             conn.commit()
             target_count = conn.execute("SELECT COUNT(*) FROM referral_targets WHERE enabled=1").fetchone()[0]
             seen_count = conn.execute("SELECT COUNT(*) FROM referral_seen").fetchone()[0]
             log.info("Referral poller initialized targets=%s seen=%s interval=%ss concurrency=%s",
                      target_count, seen_count, self.interval, self.concurrency)
+            log.info('Caser monitoring profiles=%s wheels=%s',
+                     conn.execute("SELECT COUNT(*) FROM referral_targets WHERE site='caser' AND kind='profile' AND enabled=1").fetchone()[0],
+                     conn.execute("SELECT COUNT(*) FROM referral_targets WHERE site='caser' AND kind='wheel' AND enabled=1").fetchone()[0])
             self._initialized = True
         finally:
             conn.close()
@@ -217,6 +232,13 @@ class ReferralPoller:
             "slug=COALESCE(excluded.slug, referral_targets.slug), code=COALESCE(excluded.code, referral_targets.code)",
             (target.site, target.kind, target.key, target.url, target.slug, target.code, int(bool(seeded))),
         )
+        if target.site == 'caser' and target.kind != 'wheel' and target.slug:
+            if target.kind != 'profile':
+                ReferralPoller._insert_target(conn, Target('caser', 'profile', target.slug,
+                                             f'{CASER_PUBLIC_BASE}/{target.slug}', target.slug), seeded)
+            else:
+                ReferralPoller._insert_target(conn, Target('caser', 'wheel', target.slug,
+                                             f'{CASER_PUBLIC_BASE}/{target.slug}', target.slug), seeded)
 
     def register_url(self, value: str, seeded=True):
         """Register a URL seen by a live message scanner without blocking it."""
@@ -315,6 +337,14 @@ class ReferralPoller:
                 payload = await self._request_json(session, f"https://raffles.upgrader.vip/api/raffles/{target.code}")
                 item = (payload or {}).get("raffle") or payload
                 return target, [(target.slug or (item.get("host") or {}).get("page"), item)], False, None
+            if target.kind == 'wheel':
+                payload = await self._request_json(session, f'{CASER_API_BASE}/api/w/{target.slug}/state')
+                if not isinstance(payload, dict) or 'raffle' not in payload:
+                    raise ValueError('Invalid Caser wheel state')
+                item = payload['raffle']
+                if item is not None and not isinstance(item, dict):
+                    raise ValueError('Invalid Caser wheel raffle')
+                return target, ([(target.slug, item)] if item else []), True, None
             if target.kind == "profile":
                 payload = await self._request_json(session, f"{CASER_API_BASE}/api/w/{target.slug}/draws")
                 item = (payload or {}).get("current")
@@ -345,6 +375,19 @@ class ReferralPoller:
             slug = (slug or target.slug or "").lower()
             url = f"{CASER_PUBLIC_BASE}/{slug}/r/{code}"
             identity = f"{slug}/{code}"
+            if target.kind == 'wheel':
+                # Round code distinguishes repeated prizes. Prize fields also
+                # identify stages when a multi-prize wheel keeps the same code.
+                # Prices, players, odds and changing status tags are excluded.
+                skin = item.get('skin') or {}
+                prize = item.get('prize') or {}
+                signature = json.dumps([item.get('created_at'), skin.get('name'),
+                                        skin.get('image'), prize.get('index', 1)],
+                                       ensure_ascii=False, separators=(',', ':'))
+                identity = f"wheel/{slug}/{code}/{hashlib.sha256(signature.encode()).hexdigest()[:24]}"
+                url = f'{CASER_PUBLIC_BASE}/{slug}'
+        event = {'url': url, 'site': target.site, 'slug': slug, 'code': code,
+                 'item': item, 'identity': identity, 'kind': target.kind}
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         conn = self._connect()
         try:
@@ -352,11 +395,12 @@ class ReferralPoller:
             if row:
                 conn.execute("UPDATE referral_seen SET last_seen=? WHERE id=?", (now, row[0]))
                 conn.commit()
-                return None if row[1] or baseline else {"url": url, "site": target.site, "slug": slug, "code": code, "item": item, "seen_id": row[0]}
+                return None if row[1] or baseline else {**event, 'seen_id': row[0]}
             # The live message scanners reserve exact raffle codes in yt_raffles.
             # Respect that reservation so an API discovery cannot repost a raffle
             # that was already queued from its source message.
-            reserved = conn.execute("SELECT 1 FROM yt_raffles WHERE site=? AND code=?", (target.site, code)).fetchone()
+            reserved = (None if target.kind == 'wheel' else conn.execute(
+                "SELECT 1 FROM yt_raffles WHERE site=? AND code=?", (target.site, code)).fetchone())
             if reserved:
                 conn.execute(
                     "INSERT INTO referral_seen (site,identity,raffle_url,slug,code,payload,first_seen,last_seen,published) VALUES (?,?,?,?,?,?,?,?,1)",
@@ -364,19 +408,20 @@ class ReferralPoller:
                 )
                 conn.commit()
                 return None
-            conn.execute(
+            cursor = conn.execute(
                 "INSERT INTO referral_seen (site,identity,raffle_url,slug,code,payload,first_seen,last_seen,published) VALUES (?,?,?,?,?,?,?,?,?)",
                 (target.site, identity, url, slug, code, json.dumps(item, ensure_ascii=False), now, now, int(bool(baseline))),
             )
-            conn.execute(
-                "INSERT OR IGNORE INTO yt_raffles (site,code,state,url,author) VALUES (?,?,?,?,?)",
-                (target.site, code, "external", url, slug),
-            )
+            seen_id = cursor.lastrowid
+            if target.kind != 'wheel':
+                conn.execute(
+                    "INSERT OR IGNORE INTO yt_raffles (site,code,state,url,author) VALUES (?,?,?,?,?)",
+                    (target.site, code, "external", url, slug),
+                )
             conn.commit()
             if baseline:
                 return None
-            seen_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            return {"url": url, "site": target.site, "slug": slug, "code": code, "item": item, "seen_id": seen_id}
+            return {**event, 'seen_id': seen_id}
         finally:
             conn.close()
 
@@ -405,10 +450,11 @@ class ReferralPoller:
         title = item.get("title") or item.get("skin", {}).get("name") or item.get("name") or "Новый розыгрыш"
         source = event["slug"] or "неизвестный профиль"
         site_name = "Upgrader" if event["site"] == "upgrader" else "Caser"
+        raffle_type = '\n🎡 Обычное колесо' if event.get('kind') == 'wheel' else ''
         text = (
             f"🎁 **РОЗЫГРЫШ | {site_name}**\n"
             f"👤 Профиль: `{source}`\n"
-            f"🎉 {title}\n\n"
+            f"🎉 {title}{raffle_type}\n\n"
             f"🔗 [Перейти к розыгрышу]({event['url']})\n\n"
             "🛰 Источник: автоматическая проверка страницы розыгрышей"
         )
@@ -421,13 +467,13 @@ class ReferralPoller:
                 private_text = (
                     f"🎁 РОЗЫГРЫШ | {site_name}\n"
                     f"👤 Профиль: {escape(str(source))}\n"
-                    f"🎉 {escape(str(title))}\n\n"
+                    f"🎉 {escape(str(title))}{raffle_type}\n\n"
                     f"🔗 Перейти к розыгрышу: {escape(str(event['url']))}\n\n"
                     "🛰 Источник: автоматическая проверка страницы розыгрышей"
                 )
                 self.personal_enqueue(
                     private_text, {event['site']},
-                    f"referral:{event['site']}:{event['code']}:{event['url']}",
+                    f"referral:{event['site']}:{event.get('identity', event['code'])}:{event['url']}",
                 )
             await asyncio.to_thread(self._mark_published, event["seen_id"])
 
@@ -484,6 +530,11 @@ class ReferralPoller:
         fetched_at = time.monotonic()
         events = await asyncio.to_thread(self._process_results, results)
         processed_at = time.monotonic()
+        wheels = [result for _, result in results if result[0].kind == 'wheel']
+        if wheels:
+            log.info('Caser wheels checked=%s active=%s failed=%s',
+                     len(wheels), sum(self._is_active(item) for _, items, _, _ in wheels for _, item in items),
+                     sum(error is not None for _, _, _, error in wheels))
         published = 0
         for event in events:
             try:

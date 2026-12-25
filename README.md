@@ -168,3 +168,23 @@ OCR включён только для отслеживаемых каналов
 очередь может перестроиться после перезапуска. Текстовые посты обрабатываются
 отдельно. Пределы Free Render по CPU/RAM по-прежнему действуют.
 Сборка: python build.py (ставит RapidOCR с headless OpenCV).
+
+## Caser wheel monitoring
+
+`caser_profiles.json` contains the public Caser profile slugs to monitor. Startup
+merges these with restored targets without removing existing profiles. Each
+profile has independent checks for `/api/w/<slug>/draws` and
+`/api/w/<slug>/state`. The latter supplies ordinary wheels with a stable profile
+URL and an internal round code.
+
+Wheel deduplication uses the profile, round code, creation timestamp, skin name,
+skin image and prize index. Participant counts, odds and price changes do not
+trigger posts. New rounds with the same skin remain distinguishable by code.
+Notifications link to the profile. Ticket raffles continue to use `/r/<code>`.
+
+The first successful wheel check establishes a silent baseline. Later active
+rounds and changed prizes are notified. Failed HTTP requests preserve this
+baseline state. Pending notifications are retried when the active round is
+observed again. Existing Caser group and personal subscription switches apply
+to both types. Cloudflare errors remain retryable failures and can delay
+notifications. See `Caser monitoring profiles=... wheels=...` at startup.
