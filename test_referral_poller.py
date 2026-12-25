@@ -392,6 +392,38 @@ class ReferralPollerTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM referral_seen').fetchone()[0],4)
             self.assertEqual(db.execute("SELECT count(*) FROM referral_targets WHERE site='upgrader'").fetchone()[0],1)
 
+    def test_repair_requires_successful_upgrader_counterpart(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        for path in ['r/ABC123HTTPS', 'r/DEF123HTTPS', 'r/ABC123', 'namehttps', 'r/ABC1234HTTPS']:
+            poller.register_url('https://raffles.upgrader.vip/' + path)
+        with closing(poller._connect()) as db:
+            db.execute("""UPDATE referral_targets SET last_error='HTTP 404',fail_count=4,
+                          last_checked=datetime('now','localtime') WHERE target_key LIKE '%https'""")
+            db.execute("UPDATE referral_targets SET last_checked='2026-12-24' WHERE target_key='ABC123'")
+            poller._repair_upgrader_links(db)
+            poller._repair_upgrader_links(db)
+            rows = dict(db.execute("SELECT target_key,enabled FROM referral_targets"))
+            self.assertEqual(rows, {'ABC123HTTPS':0, 'ABC123':1, 'DEF123HTTPS':1,
+                                    'DEF123':1, 'namehttps':1, 'ABC1234HTTPS':1})
+            self.assertEqual(db.execute("SELECT seeded FROM referral_targets WHERE target_key='DEF123'").fetchone()[0], 1)
+
+    def test_upgrader_missing_links_back_off_without_losing_targets(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        poller.register_url('https://raffles.upgrader.vip/r/XYZ123')
+        poller.register_url('https://raffles.upgrader.vip/creator')
+        with closing(poller._connect()) as db:
+            db.execute("""UPDATE referral_targets SET last_error='HTTP 404',fail_count=4,
+                          last_checked=datetime('now','localtime') WHERE kind='raffle'""")
+            db.commit()
+        self.assertEqual([row[2] for row in poller._targets('upgrader')], ['profile'])
+        with closing(poller._connect()) as db:
+            db.execute("UPDATE referral_targets SET last_checked=datetime('now','localtime','-25 hours')")
+            db.commit()
+        self.assertEqual(len(poller._targets('upgrader')), 2)
+        self.assertEqual(poller._targets('caser'), [])
+
     def test_discovery_validates_actual_raffles_and_resumes_without_reposting(self):
         from caser_discovery import discover
         calls = []

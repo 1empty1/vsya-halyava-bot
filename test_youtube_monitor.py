@@ -36,11 +36,15 @@ def page(video=VIDEO):
 
 class Videos(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        sleeper = patch.object(yt.asyncio, 'sleep', new=AsyncMock())
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)
         self.send = AsyncMock()
         self.monitor = yt.Monitor(self.db,None,self.send,AsyncMock(),{'telegram':'online'})
         self.monitor.start -= 600
+        self.monitor.api_key = ''
 
     async def scan(self, body, videos=None):
         self.monitor.read = AsyncMock(side_effect=[(body,{}),(videos or page(),{})])
@@ -182,3 +186,48 @@ class Videos(unittest.IsolatedAsyncioTestCase):
             self.monitor.pause_until = 0
             await self.monitor.cycle()
         self.assertEqual(self.monitor.outcomes['test'], 'feed')
+
+    async def test_fallback_limit_does_not_block_feed_or_trigger_more_pages(self):
+        err = self.unavailable(429)
+        err.headers = {'Retry-After':'900'}
+        self.monitor.read = AsyncMock(side_effect=[self.unavailable(),self.unavailable(),(xml(''),{}),err])
+        with patch.object(yt,'CHANNELS',{'first':'A','second':'B','test':'C'}):
+            await self.monitor.cycle()
+        self.assertEqual(self.monitor.read.await_count,4)
+        self.assertTrue(all('/feeds/' in call.args[0] for call in self.monitor.read.await_args_list[:3]))
+        self.assertEqual(self.monitor.pause_until,0)
+        self.assertGreater(self.monitor.page_pause,time.monotonic()+895)
+        self.assertEqual(self.monitor.status['youtube_stage_errors']['videos']['429'],1)
+        self.assertEqual(self.monitor.status['youtube_last_scan'],{'ok':1,'failed':2})
+
+    async def test_watch_rate_limit_keeps_feed_available(self):
+        self.monitor.read = AsyncMock(side_effect=[self.unavailable(),(self.uploads(),{}),self.unavailable(429),(xml(''),{})])
+        self.assertFalse(await self.monitor.check('test','Example'))
+        self.assertTrue(await self.monitor.check('test','Example'))
+        self.monitor.snapshot()
+        self.assertEqual(self.monitor.status['youtube_stage_errors']['watch']['429'],1)
+        self.assertEqual(self.monitor.pause_until,0)
+
+    async def test_api_fallback_still_verifies_regular_videos(self):
+        self.monitor.api_key='test-only'
+        uid='UC'+'a'*22
+        record={'snippet':{'playlistId':'UU'+uid[2:], 'videoOwnerChannelId':uid,'description':UP},
+                'contentDetails':{'videoId':VIDEO,'videoPublishedAt':datetime.now(timezone.utc).isoformat()}}
+        self.monitor.api_read=AsyncMock(return_value={'items':[record]})
+        self.monitor.read=AsyncMock(side_effect=[self.unavailable(),(self.uploads(uid),{})])
+        self.assertTrue(await self.monitor.check(uid,'good'))
+        self.assertEqual(self.monitor.outcomes[uid],'api')
+        await self.monitor.deliver()
+        self.send.assert_awaited_once()
+        self.assertFalse(self.monitor.api_due(uid))
+
+    async def test_api_does_not_publish_unverified_upload(self):
+        self.monitor.api_key='test-only'
+        uid='UC'+'b'*22
+        record={'snippet':{'playlistId':'UU'+uid[2:], 'videoOwnerChannelId':uid,'description':UP},
+                'contentDetails':{'videoId':VIDEO,'videoPublishedAt':datetime.now(timezone.utc).isoformat()}}
+        self.monitor.api_read=AsyncMock(return_value={'items':[record]})
+        self.monitor.read=AsyncMock(side_effect=[self.unavailable(),(self.uploads(uid).replace(VIDEO.encode(), b'other_video'),{})])
+        await self.monitor.check(uid,'bad')
+        await self.monitor.deliver()
+        self.send.assert_not_awaited()

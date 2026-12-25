@@ -43,15 +43,32 @@ class StatusQueue:
             else:
                 log.warning('Scanner error: %s', text.strip())
 
+async def restore_current(database, path):
+    """Only expose a copy that was current at the end of the restore."""
+    from incremental import RowCheckpoint
+    for _ in range(3):
+        checkpoint = RowCheckpoint(database, 'scanner')
+        for suffix in ('-wal', '-shm'):
+            Path(str(path)+suffix).unlink(missing_ok=True)
+        # Wait for the executor to finish before closing its database.
+        restore = asyncio.create_task(checkpoint.restore(path))
+        try:
+            await asyncio.shield(restore)
+        except asyncio.CancelledError:
+            await asyncio.gather(restore, return_exceptions=True)
+            raise
+        revision = await asyncio.to_thread(database.read_revision, 'scanner')
+        if revision is not None and checkpoint.version == revision:
+            return checkpoint
+        log.info('Scanner revision changed during restore; fetching a fresh copy')
+    raise RuntimeError('Scanner revision kept changing during restore')
+
+
 async def start(app):
-    from incremental import RowCheckpoint as Checkpoints
     directory = Path(os.getenv('SCANNER_DATA_DIR', '/tmp/halyava'))
     directory.mkdir(parents=True, exist_ok=True)
     path = directory/'scanner.sqlite3'
-    checkpoint = Checkpoints(app['snapshot_db'], 'scanner')
-    for suffix in ('-wal','-shm'):
-        Path(str(path)+suffix).unlink(missing_ok=True)
-    await checkpoint.restore(path)
+    checkpoint = await restore_current(app['snapshot_db'], path)
     if not path.exists():
         raise RuntimeError('Migrated scanner database is required')
     import scanner_cloud as scanner
@@ -60,10 +77,14 @@ async def start(app):
     scanner.load_seen_ocr_posts_from_db()
     store = Store(path)
     from admin import migrate_channel_duplicates
-    removed = migrate_channel_duplicates(store.db)
-    if removed:
-        await checkpoint.save(store)
-        log.info('Archived %s duplicate source rows', removed)
+    try:
+        removed = migrate_channel_duplicates(store.db)
+        if removed:
+            await checkpoint.save(store)
+            log.info('Archived %s duplicate source rows', removed)
+    except BaseException:
+        store.db.close()
+        raise
     app['scanner_store'] = store
     app['scanner_checkpoint'] = checkpoint
     save_requested = asyncio.Event()

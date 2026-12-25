@@ -22,6 +22,128 @@ class FakeRequest:
         return self.update
 
 
+class ScannerHandoffTests(unittest.IsolatedAsyncioTestCase):
+    async def test_render_waits_with_healthy_webhook_then_starts_without_probe(self):
+        from unittest.mock import MagicMock, patch
+        from web import schedule_scanner, health
+        app = {'healthy': True, 'bot': MagicMock(), 'lock': asyncio.Lock(),
+               'store': MagicMock(), 'persist_event': asyncio.Event()}
+        app['bot'].update = AsyncMock()
+        app['store'].get.return_value = '0'
+        started = asyncio.Event()
+        async def start(_):
+            started.set()
+        with patch.dict(os.environ, ENABLE_SCANNER='1', RENDER='true',
+                        WEBHOOK_SECRET='test-secret', SCANNER_HANDOFF_SECONDS='0.15'), \
+                patch('scanner_host.start', side_effect=start):
+            await schedule_scanner(app)
+            self.assertEqual(app['scanner_status']['telegram'], 'starting')
+            self.assertFalse(started.is_set())
+            reply = await webhook(FakeRequest(app, {'update_id': 10, 'message': {}}))
+            self.assertEqual(reply.status, 200)
+            app['bot'].update.assert_awaited_once()
+            await asyncio.wait_for(app['scanner_boot'], 1)
+            self.assertTrue(started.is_set())
+            self.assertEqual((await health(FakeRequest(app, {}))).status, 200)
+
+    async def test_cancel_during_handoff_does_not_start_or_save_scanner(self):
+        from unittest.mock import patch
+        from web import schedule_scanner, cleanup
+        app = {'healthy': True, 'session': AsyncMock()}
+        with patch.dict(os.environ, ENABLE_SCANNER='1', RENDER='true', SCANNER_HANDOFF_SECONDS='60'), \
+                patch('scanner_host.start', new=AsyncMock()) as start:
+            await schedule_scanner(app)
+            await asyncio.sleep(0)
+            await cleanup(app)
+            self.assertTrue(app['scanner_boot'].cancelled())
+            start.assert_not_awaited()
+            app['session'].close.assert_awaited_once()
+
+    async def test_changed_scanner_checkpoint_is_reloaded_before_use(self):
+        from unittest.mock import patch
+        from test_incremental import VersionedRows
+        from scanner_host import restore_current
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, STATE_ENCRYPTION_KEY=Fernet.generate_key().decode()):
+            root = Path(directory)
+            remote = VersionedRows()
+            previous = Checkpoints(remote, 'scanner')
+            store = Store(root/'previous.db')
+            store.set('last_seen', '10')
+            await previous.save(store)
+            store.set('last_seen', '11')
+            with sqlite3.connect(store.path) as conn:
+                from incremental import read_cache
+                final = read_cache(conn)
+            conn.close()
+            store.db.close()
+            calls = []
+            def revision(name):
+                calls.append(name)
+                if len(calls) == 1:
+                    previous.sync(final)
+                return remote.version
+            remote.read_revision = revision
+            checkpoint = await restore_current(remote, root/'next.db')
+            self.assertEqual(calls, ['scanner', 'scanner'])
+            self.assertEqual(checkpoint.version, remote.version)
+            restored = Store(root/'next.db')
+            try:
+                self.assertEqual(restored.get('last_seen'), '11')
+            finally:
+                restored.db.close()
+            self.assertEqual(len(remote.calls), 2)
+
+    async def test_cancel_during_restore_waits_for_copy_and_skips_workers(self):
+        from scanner_host import restore_current
+        from unittest.mock import MagicMock, patch
+        database = MagicMock()
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def restore(path):
+            entered.set()
+            await release.wait()
+        with tempfile.TemporaryDirectory() as directory, patch('incremental.RowCheckpoint') as checkpoint:
+            checkpoint.return_value.restore = restore
+            task = asyncio.create_task(restore_current(database, Path(directory)/'db'))
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            database.read_revision.assert_not_called()
+
+    async def test_admin_can_view_home_during_handoff(self):
+        from admin import Admin
+        from bot import Bot
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory)/'db')
+            bot = Bot('test', store, -1, [])
+            bot.api = AsyncMock()
+            bot.admin = Admin(bot, {'scanner_status': {'telegram': 'starting'}}, {7})
+            try:
+                await bot.update({'message': {'from': {'id': 7}, 'chat': {'type': 'private', 'id': 7},
+                                              'message_id': 99, 'text': '/admin'}})
+                self.assertIn('adm:home', str(bot.api.call_args.kwargs))
+            finally:
+                store.db.close()
+
+    async def test_admin_jobs_wait_for_ready_scanner(self):
+        from web import run_admin_jobs
+        from unittest.mock import MagicMock
+        admin = MagicMock()
+        admin.worker = AsyncMock()
+        ready = asyncio.Event()
+        app = {'scanner_boot': asyncio.create_task(ready.wait())}
+        jobs = asyncio.create_task(run_admin_jobs(app, admin))
+        await asyncio.sleep(0)
+        admin.worker.assert_not_awaited()
+        ready.set()
+        await asyncio.wait_for(jobs, 1)
+        admin.worker.assert_awaited_once()
+
+
 class WebhookReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_shutdown_flushes_real_changes_without_forcing_traffic_revision(self):
         from web import cleanup

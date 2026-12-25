@@ -45,6 +45,10 @@ def youtube_card(status):
         lines.append('Первая проверка ещё не завершена')
     if status.get('youtube_fallback_ok'):
         lines.append(f"Через вкладку «Видео» · {status['youtube_fallback_ok']}")
+    if status.get('youtube_api_enabled'):
+        lines.append(f"Через YouTube Data API · {status.get('youtube_api_ok',0)}")
+    if status.get('youtube_page_pause_seconds'):
+        lines.append('Резервные страницы на паузе по лимиту YouTube')
     if status.get('youtube_errors'):
         reasons = {'UnavailableChannel': 'канал недоступен', 'ValueError': 'нет подтверждения',
                    'TimeoutError': 'тайм-аут'}
@@ -145,8 +149,10 @@ def render(admin, owner, screen, brand=None, page=0):
             live = sum(r['slug'] in report['active'] and not r['fail_count'] for r in enabled)
             errors = sum(bool(r['fail_count']) for r in enabled)
             text += f"\n\n🎡 Колёса Caser · активных {live} · ошибок {errors}"
-        if (s.get('youtube_last_scan') or {}).get('failed'):
-            text += f"\n⚠️ YouTube · не проверено {s['youtube_last_scan']['failed']}"
+        if s.get('youtube_last_scan'):
+            missed = s.get('youtube_channels',0)-s['youtube_last_scan']['ok']
+            if missed > 0:
+                text += f"\n⚠️ YouTube · не проверено {missed}"
         rows = [[b('🎡 Колёса Caser','wheels:all:0'), b('🌐 Сайты','sites')],
                 [b('📈 Аналитика','stats'), b('📬 Доставка','delivery')],
                 [b('📡 Источники','sources'), b('👥 Пользователи','users:0')],

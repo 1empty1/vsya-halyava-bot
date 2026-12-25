@@ -243,6 +243,7 @@ class ReferralPoller:
                 AND slug IN (SELECT slug FROM caser_retired WHERE restored=0)""").rowcount
             if removed:
                 log.info('Removed %s Caser targets from retired profiles', removed)
+            self._repair_upgrader_links(conn)
             # The legacy raffle table is the source of the existing 500+ links.
             # Copying its identities makes the migration idempotent and prevents
             # a deployment from reposting everything that was already delivered.
@@ -626,10 +627,37 @@ class ReferralPoller:
             self._set_target_state(target)
         return events
 
+    def _repair_upgrader_links(self, db):
+        # Bad legacy URLs captured the protocol of an adjacent link. Keep the
+        # original row until the canonical address has actually succeeded.
+        rows = db.execute("""SELECT id,kind,target_key FROM referral_targets
+            WHERE enabled=1 AND site='upgrader' AND last_error='HTTP 404'
+            AND fail_count>=3 AND target_key LIKE '%https'""").fetchall()
+        repaired = seeded = 0
+        for row_id, kind, key in rows:
+            if kind == 'profile' and key in {'dmg5https','kairihttps','kirokihttps','mike4hhttps'}:
+                path = key[:-5]
+            elif kind == 'raffle' and re.fullmatch('[A-Z0-9]{6}HTTPS', key):
+                path = 'r/' + key[:-5]
+            else:
+                continue
+            clean = parse_target_url('https://raffles.upgrader.vip/' + path)
+            existing = db.execute("""SELECT enabled,last_checked,last_error FROM referral_targets
+                WHERE site='upgrader' AND kind=? AND target_key=?""", (kind, clean.key)).fetchone()
+            if existing is None:
+                self._insert_target(db, clean, seeded=True)
+                seeded += 1
+            elif existing[0] and existing[1] and existing[2] is None:
+                db.execute("UPDATE referral_targets SET enabled=0 WHERE id=?", (row_id,))
+                repaired += 1
+        self.report['upgrader'].update(retired_duplicates=repaired, seeded_repairs=seeded)
+
     def _targets(self, site):
         with closing(self._connect()) as db:
             return db.execute("""SELECT id,site,kind,target_key,target_url,slug,code,seeded,last_error
                 FROM referral_targets WHERE enabled=1 AND site=?
+                  AND NOT (site='upgrader' AND last_error IS 'HTTP 404' AND fail_count>=3
+                           AND last_checked IS NOT NULL AND last_checked>datetime('now','localtime','-1 day'))
                 ORDER BY (kind='profile') DESC, (last_error IS 'HTTP 429') DESC, last_checked, id""",
                 (site,)).fetchall()
 

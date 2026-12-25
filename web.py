@@ -52,6 +52,12 @@ class SnapshotDatabase(PostgresRows):
         finally:
             connection.close()
 
+    def read_revision(self, name):
+        with self.connection() as conn, conn.cursor() as cursor:
+            cursor.execute('SELECT revision FROM halyava_revisions WHERE name=%s', (name,))
+            row = cursor.fetchone()
+            return row[0] if row else None
+
     def load(self, name):
         connection = self._connect()
         try:
@@ -77,6 +83,47 @@ class SnapshotDatabase(PostgresRows):
             if self.shared is not None:
                 self.shared.close()
                 self.shared = None
+
+async def schedule_scanner(app):
+    if os.getenv('ENABLE_SCANNER', '0') != '1':
+        return
+    from scanner_host import start
+    render = os.getenv('RENDER') == 'true' or bool(os.getenv('RENDER_INSTANCE_ID'))
+    delay = float(os.getenv('SCANNER_HANDOFF_SECONDS', '40' if render else '0'))
+    if delay <= 0:
+        await start(app)
+        return
+
+    # Render drains the old instance only after the new HTTP server is ready.
+    # Returning from startup lets it switch webhooks before we restore SQLite.
+    status = {'enabled': True, 'telegram': 'starting', 'twitch': 'starting',
+              'vk': 'starting', 'handoff_until': int(time.time() + delay)}
+    app['scanner_status'] = status
+
+    async def boot():
+        log.info('Scanner handoff: delaying restore for %.1fs', delay)
+        await asyncio.sleep(delay)
+        status.pop('handoff_until', None)
+        while True:
+            try:
+                await start(app)
+                log.info('Scanner handoff complete')
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                status.update(storage_ok=False, last_error_at=int(time.time()))
+                log.warning('Scanner startup will retry: %s', type(exc).__name__)
+                await asyncio.sleep(5)
+
+    app['scanner_boot'] = asyncio.create_task(boot(), name='scanner-handoff')
+
+
+async def run_admin_jobs(app, admin):
+    if 'scanner_boot' in app:
+        await asyncio.shield(app['scanner_boot'])
+    await admin.worker()
+
 
 async def startup(app):
     app['session'] = aiohttp.ClientSession(trace_configs=[trace()], timeout=aiohttp.ClientTimeout(total=35))
@@ -109,12 +156,10 @@ async def startup(app):
     app['ocr_worker'] = OCRWorker()
     app['worker'] = asyncio.create_task(deliver(app))
     app['persist_worker'] = asyncio.create_task(persist_bot_state(app))
-    if os.getenv('ENABLE_SCANNER', '0') == '1':
-        from scanner_host import start
-        await start(app)
+    await schedule_scanner(app)
     from admin import Admin
     bot.admin = Admin(bot, app, {int(x) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip()})
-    app['admin_worker'] = asyncio.create_task(bot.admin.worker())
+    app['admin_worker'] = asyncio.create_task(run_admin_jobs(app, bot.admin))
     log.info('Webhook bot ready: @%s', me['username'])
 
 async def webhook(request):
@@ -232,6 +277,9 @@ async def cleanup(app):
     if app.get('admin_worker'):
         app['admin_worker'].cancel()
         await asyncio.gather(app['admin_worker'], return_exceptions=True)
+    if 'scanner_boot' in app:
+        app['scanner_boot'].cancel()
+        await asyncio.gather(app['scanner_boot'], return_exceptions=True)
     if 'scanner_runner' in app:
         from scanner_host import stop
         await stop(app)
@@ -542,6 +590,8 @@ def make_app():
     async def channel_add(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
             raise web.HTTPUnauthorized()
+        if request.app.get('scanner_store') is None:
+            raise web.HTTPServiceUnavailable(text='Scanner is starting')
         from admin import normalize_channel
         body = await request.json()
         if not isinstance(body, dict) or body.get('platform') not in ('TELEGRAM', 'TWITCH') or not isinstance(body.get('name'), str):
@@ -613,6 +663,8 @@ def make_app():
     async def sync_twitch(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):
             raise web.HTTPUnauthorized()
+        if request.app.get('scanner_store') is None:
+            raise web.HTTPServiceUnavailable(text='Scanner is starting')
         try:
             synced = await request.app['bot'].admin.sync_twitch(await request.json())
         except ValueError as exc:

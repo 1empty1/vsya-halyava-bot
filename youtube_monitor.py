@@ -4,6 +4,8 @@ from collections import Counter
 from bandwidth import traffic
 import json
 import logging
+import os
+from email.utils import parsedate_to_datetime
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -50,6 +52,18 @@ def entries(xml, uid):
             continue
         for link in raffles(item.findtext('.//{*}description') or ''):
             yield published, video, link
+
+
+def retry_delay(exc):
+    value = (getattr(exc, 'headers', None) or {}).get('Retry-After', '')
+    try:
+        return int(value) if value.isdigit() else max(0, parsedate_to_datetime(value).timestamp()-time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0
+
+
+class PagePaused(RuntimeError):
+    pass
 
 
 class UnavailableChannel(ValueError):
@@ -148,6 +162,15 @@ class Monitor:
         self.outcomes = {}
         self.cursor = 0
         self.feed_errors = Counter()
+        self.stage_errors = {}
+        self.stage = 'feed'
+        self.page_pause = self.api_pause = self.next_page = 0
+        self.api_key = os.getenv('YOUTUBE_API_KEY', '').strip()
+        self.deferred = None
+        self.page_budget = 60
+        self.fallback_cursor = 0
+        with db:
+            db.execute('CREATE TABLE IF NOT EXISTS yt_api_checks(uid TEXT PRIMARY KEY, stamp REAL)')
         status.update(youtube_channels=len(CHANNELS), youtube_interval=INTERVAL)
 
     async def read(self, url, headers):
@@ -158,10 +181,64 @@ class Monitor:
             body = await r.read()
             return body, {'If-None-Match': r.headers['ETag']} if r.headers.get('ETag') else {}
 
+    async def page(self, stage, url, headers):
+        self.stage = stage
+        now = time.monotonic()
+        if now < self.page_pause or self.page_budget <= 0:
+            raise PagePaused()
+        if self.next_page > now:
+            await asyncio.sleep(self.next_page-now)
+        self.next_page = time.monotonic() + 2
+        self.page_budget -= 1
+        return await self.read(url, headers)
+
+    def api_due(self, uid):
+        if not self.api_key or self.api_pause > time.monotonic() or not re.fullmatch(r'UC[\w-]{22}', uid, re.ASCII):
+            return False
+        # One playlistItems call per channel per 30 min, even after restarts.
+        # 157 channels x 48 = 7536 units/day maximum at the current channel count.
+        row = self.db.execute('SELECT stamp FROM yt_api_checks WHERE uid=?', (uid,)).fetchone()
+        return not row or time.time()-row[0] >= max(1800, len(CHANNELS)*10)
+
+    async def api_read(self, playlist):
+        params = {'part':'snippet,contentDetails','playlistId':playlist,'maxResults':'50',
+                  'fields':'items(snippet(playlistId,videoOwnerChannelId,description),contentDetails(videoId,videoPublishedAt))'}
+        async with self.session.get('https://www.googleapis.com/youtube/v3/playlistItems',
+                                    params=params, headers={'X-Goog-Api-Key':self.api_key},
+                                    allow_redirects=False, timeout=15) as response:
+            response.raise_for_status()
+            return await response.json()
+
+    async def scan_api(self, uid, author):
+        self.stage = 'api'
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO yt_api_checks VALUES(?,?)', (uid,time.time()))
+        playlist = 'UU'+uid[2:]
+        result = await self.api_read(playlist)
+        if not isinstance(result.get('items'), list):
+            raise ValueError('Invalid playlist')
+        links = []
+        for item in result['items']:
+            snippet, details = item['snippet'], item['contentDetails']
+            if snippet.get('playlistId') != playlist or snippet.get('videoOwnerChannelId') != uid:
+                raise ValueError('Unexpected upload owner')
+            video = details['videoId']
+            stamp = datetime.fromisoformat(details['videoPublishedAt'])
+            if not stamp.tzinfo or not re.fullmatch(r'[\w-]{11}', video, re.ASCII):
+                raise ValueError('Incomplete upload')
+            links.extend((stamp.timestamp(), video, link) for link in raffles(snippet['description']))
+        await self.store_links(uid, author, links, {}, verify_owner=True)
+        return 'api'
+
+    async def fallback(self, uid, author):
+        if self.api_due(uid):
+            return await self.scan_api(uid, author)
+        return await self.scan_public(uid, author)
+
     async def scan_public(self, uid, author):
         # Keep this public fallback sequential. Never use it after access denials
         # or rate limits. Reject uncertain pages instead of treating them as empty.
-        page, _ = await self.read('https://www.youtube.com/channel/'+uid+'/videos?hl=en',
+        page, _ = await self.page('videos', 'https://www.youtube.com/channel/'+uid+'/videos?hl=en',
                                   {'Accept-Language': 'en-US,en;q=0.9'})
         videos = await asyncio.to_thread(uploads, page.decode('utf8'), uid)
         now = time.time()
@@ -172,8 +249,7 @@ class Monitor:
             if checked >= 12:
                 raise ValueError('Too many unverified uploads')
             checked += 1
-            await asyncio.sleep(.3)
-            page, _ = await self.read('https://www.youtube.com/watch?v='+video+'&hl=en', {})
+            page, _ = await self.page('watch', 'https://www.youtube.com/watch?v='+video+'&hl=en', {})
             info = await asyncio.to_thread(watch_description, page.decode('utf8'), uid, video)
             if info:
                 published, links = info
@@ -200,13 +276,21 @@ class Monitor:
             self.feed_errors[str(status or type(exc).__name__)] += 1
             if status not in (500, 502, 503, 504):
                 raise
-            return await self.scan_public(uid, author)
+            if self.deferred is not None:
+                self.deferred.append((uid, author))
+                raise
+            if not self.api_due(uid) and (time.monotonic() < self.page_pause or self.page_budget <= 0):
+                raise
+            return await self.fallback(uid, author)
         if body is None:
             return
+        await self.store_links(uid, author, entries(body, uid), headers)
+
+    async def store_links(self, uid, author, links, headers, verify_owner=False):
         candidates = []
         now = time.time()
         with self.db:
-            for ts, video, (site, code, url) in entries(body, uid):
+            for ts, video, (site, code, url) in links:
                 if ts <= self.start:
                     self.db.execute("INSERT OR IGNORE INTO yt_raffles(site,code,state) VALUES(?,?,'old')",
                                     (site, code))
@@ -214,8 +298,8 @@ class Monitor:
                         'SELECT 1 FROM yt_raffles WHERE site=? AND code=?', (site, code)).fetchone():
                     candidates.append((site, code, video, url))
         if candidates:
-            page, _ = await self.read('https://www.youtube.com/channel/'+uid+'/videos', {})
-            ids = await asyncio.to_thread(regular_ids, page.decode('utf8'))
+            page, _ = await self.page('verify', 'https://www.youtube.com/channel/'+uid+'/videos', {})
+            ids = await asyncio.to_thread(uploads, page.decode('utf8'), uid if verify_owner else None)
             with self.db:
                 for site, code, video, url in candidates:
                     if video in ids:
@@ -247,28 +331,42 @@ class Monitor:
             log.info('YouTube %s %s %s video=%s', 'queued' if self.outbox else 'delivered', site, code, video)
 
     def snapshot(self):
-        failed = Counter(v for v in self.outcomes.values() if v not in ('feed', 'public'))
+        failed = Counter(v for v in self.outcomes.values() if v not in ('feed', 'public', 'api'))
         counts = {'ok': len(self.outcomes)-sum(failed.values()), 'failed': sum(failed.values())}
         self.status.update(youtube_scan=counts, youtube_retries=len(self.retry),
                            youtube_fallback_ok=sum(v == 'public' for v in self.outcomes.values()),
+                           youtube_api_ok=sum(v == 'api' for v in self.outcomes.values()),
+                           youtube_api_enabled=bool(self.api_key),
+                           youtube_stage_errors={k:dict(v) for k,v in self.stage_errors.items()},
+                           youtube_page_pause_seconds=max(0, int(self.page_pause-time.monotonic())),
                            youtube_errors=dict(failed), youtube_feed_errors=dict(self.feed_errors))
         return counts
 
-    async def check(self, uid, author):
+    async def check(self, uid, author, fallback=False):
+        self.stage = 'feed'
         try:
-            result = await self.scan(uid, author)
+            result = await self.fallback(uid, author) if fallback else await self.scan(uid, author)
         except Exception as exc:
             status = getattr(exc, 'status', None)
             self.outcomes[uid] = str(status or type(exc).__name__)
+            self.stage_errors.setdefault(self.stage, Counter())[self.outcomes[uid]] += 1
+            if self.stage == 'api' and status in (400, 401, 403):
+                self.api_pause = time.monotonic()+max(3600, retry_delay(exc))
             if status in (404, 410) or isinstance(exc, UnavailableChannel):
                 self.retry.pop(uid, None)
             else:
                 attempt = self.retry.get(uid, (0, 0))[0] + 1
                 delay = min(600, 30 * 2 ** min(attempt - 1, 5))
                 if status == 429:
-                    header = (getattr(exc, 'headers', None) or {}).get('Retry-After', '')
-                    delay = max(120, delay, int(header) if header.isdigit() else 0)
-                    self.pause_until = time.monotonic() + delay
+                    wait = max(120, delay, retry_delay(exc))
+                    if self.stage == 'feed':
+                        delay = wait
+                        self.pause_until = time.monotonic()+wait
+                    elif self.stage == 'api':
+                        self.api_pause = time.monotonic()+wait
+                    else:
+                        self.page_pause = time.monotonic()+max(600, wait)
+                    log.warning('YouTube limit stage=%s retry_after=%ss', self.stage, wait)
                 self.retry[uid] = (attempt, time.monotonic() + delay)
             if len(self.retry) <= 3:
                 log.warning('YouTube check %s failed: %s %s', uid, type(exc).__name__, status)
@@ -285,6 +383,9 @@ class Monitor:
     async def cycle(self):
         self.outcomes.clear()
         self.feed_errors.clear()
+        self.stage_errors.clear()
+        self.deferred = []
+        self.page_budget = 60
         self.watch_cache = {key: due for key, due in self.watch_cache.items() if due > time.time()}
         self.snapshot()
         channels = list(CHANNELS.items())
@@ -298,6 +399,21 @@ class Monitor:
             self.snapshot()
             await self.pending()
             await asyncio.sleep(.3)
+        queue, self.deferred = self.deferred, None
+        # Only after completing the RSS pass, spend a bounded number of page
+        # requests. A fallback limit must never starve unrelated feeds.
+        if queue:
+            offset = self.fallback_cursor % len(queue)
+            for uid, author in queue[offset:] + queue[:offset]:
+                if time.monotonic() < self.pause_until:
+                    break
+                if not self.api_due(uid) and (time.monotonic() < self.page_pause or self.page_budget <= 0):
+                    continue
+                self.fallback_cursor += 1
+                await self.check(uid, author, fallback=True)
+                self.snapshot()
+                await self.pending()
+                await asyncio.sleep(.3)
         await self.pending()
         await self.persist()
         totals = dict(self.db.execute('SELECT state, count(*) FROM yt_raffles GROUP BY state'))
