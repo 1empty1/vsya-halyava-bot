@@ -245,6 +245,36 @@ class ReferralPollerTests(unittest.TestCase):
         self.assertEqual(set(rows), {('profile', 'csr'), ('wheel', 'csr'),
                                      ('profile', 'badbell'), ('wheel', 'badbell')})
 
+
+    def test_adjacent_links_do_not_create_fake_profiles(self):
+        links = extract_targets('https://raffles.caser.gg/sergohttps://raffles.caser.new/abc/r/123456')
+        self.assertEqual([t.key for t in links], ['sergo', 'abc/123456'])
+
+    def test_wheel_report_distinguishes_404_empty_and_invalid_responses(self):
+        poller = ReferralPoller(self.path, None, None)
+        row = (1, 'caser', 'wheel', 'csr', 'https://raffles.caser.new/csr', 'csr', None, 1)
+        for payload, reason in [(None, 'HTTP 404'), ({}, 'Invalid Caser wheel state'),
+                                ({'raffle': None}, None), ({'raffle': self.wheel()}, None)]:
+            with patch.object(poller, '_request_json', new=AsyncMock(return_value=payload)):
+                result = asyncio.run(poller._poll_target(None, row))
+            self.assertEqual(str(result[3]) if result[3] else None, reason)
+        self.assertEqual(poller.error_label(TimeoutError()), 'Timeout')
+        self.assertEqual(poller.error_label(ValueError('secret')), 'ValueError')
+
+    def test_cycle_snapshot_and_automatic_counts(self):
+        poller = ReferralPoller(self.path, None, None, personal_enqueue=lambda *a: 1)
+        poller.initialize()
+        poller.register_url('https://raffles.caser.new/csr', seeded=False)
+        async def fetch(session, url):
+            return {'raffle': self.wheel()} if url.endswith('/state') else {'current': None}
+        with patch.object(poller, '_request_json', side_effect=fetch), patch.object(poller, 'refresh_sitemap', new=AsyncMock()):
+            self.assertEqual(asyncio.run(poller.poll_once()), 1)
+            self.assertEqual(asyncio.run(poller.poll_once()), 0)
+        self.assertEqual(poller.report['checked'], 2)
+        self.assertEqual(poller.report['active']['csr']['code'], 'USP8KC')
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT sum(amount) FROM scanner_daily WHERE kind='raffle' AND source='caser'").fetchone()[0], 1)
+
     def test_wheel_malformed_response_does_not_clear_initial_baseline(self):
         poller = ReferralPoller(self.path, None, None)
         with patch.object(poller, '_request_json', new=AsyncMock(return_value={'error': 'Unavailable'})):

@@ -1,5 +1,6 @@
 """Private owner-only scanner management with durable, idempotent jobs."""
 import dashboard
+import monitor_panel
 import asyncio
 import json
 import secrets
@@ -123,7 +124,7 @@ class Admin:
             return await self.show(owner,'Сканер ещё запускается.',[[b('← Главное меню','home')]],message_id)
         rows=scanner.db.execute('SELECT min(id) AS id,name FROM channels WHERE platform=? GROUP BY name ORDER BY name COLLATE NOCASE',(platform,)).fetchall()
         pages=max(1,(len(rows)+9)//10);page=max(0,min(page,pages-1))
-        buttons=[[b('➕ Добавить канал',f'add:{kind}')]]
+        buttons=[[b('➕ Добавить канал',f'add:{kind}'), b('🔍 Поиск','find')]]
         for row in rows[page*10:page*10+10]:
             buttons.append([b('📺 '+row['name'],f"pick:{kind}:{row['id']}:{page}")])
         nav=[]
@@ -147,7 +148,7 @@ class Admin:
         if page:nav.append(b('← Назад',f'users:{page-1}'))
         nav.append(b(f'{page+1} / {pages}',f'users:{page}'))
         if page+1<pages:nav.append(b('Вперёд →',f'users:{page+1}'))
-        buttons.extend([nav,[b('⌂ Главное меню','home')]])
+        buttons.extend([nav,[b('🔍 Поиск','find'),b('📊 Подписки','audience')],[b('⌂ Главное меню','home')]])
         await self.show(owner,f'👥 Пользователи бота: {total} · Забанены: {banned}\nСтраница {page+1} / {pages}\n\nВыбери пользователя. Имена старых пользователей появятся после их следующего обращения к боту.',buttons,mid)
 
     async def user_card(self, owner, uid, page, mid=None):
@@ -163,6 +164,20 @@ class Admin:
         else:text+='\n🛡 Администратор — бан недоступен.'
         buttons.append([b('← Пользователи',f'users:{page}'),b('⌂ Меню','home')])
         await self.show(owner,text,buttons,mid)
+
+    def monitor_db(self):
+        scanner = self.app.get('scanner_store')
+        return scanner.db if scanner else None
+
+    def request_checkpoint(self):
+        request = self.app.get('request_scanner_save')
+        if request:
+            request()
+
+    async def wheels(self, owner, mid, mode, page, selected=None):
+        report = self.app.get('scanner_status', {}).get('referrals', {})
+        text, rows = monitor_panel.wheel_view(self.monitor_db(), report, self.button, mode, page, selected)
+        await self.show(owner, text, rows, mid, rich=True)
 
     async def callback(self, cb):
         data=cb.get('data','')
@@ -206,7 +221,27 @@ class Admin:
             await self.panel(owner, 'settings', mid)
             return True
         self.set_ui(owner,{})
-        if action in dashboard.SCREENS:
+        if action in ('find', 'caseradd'):
+            self.set_ui(owner, {'mode': action, 'expires': time.time()+300})
+            prompt = ('🔍 Введи логин пользователя, его ID, имя канала или профиль Caser.'
+                      if action == 'find' else '🎡 Пришли ссылку на Caser. Например, https://raffles.caser.new/theeto')
+            await self.show(owner, prompt, [[b('Отмена','home')]], mid)
+        elif re.fullmatch(r'adm:wheels:(all|active|paused|errors):[0-9]{1,5}', data):
+            await self.wheels(owner, mid, parts[2], int(parts[3]))
+        elif re.fullmatch(r'adm:wheel:[0-9]{1,15}:(all|active|paused|errors):[0-9]{1,5}', data):
+            await self.wheels(owner, mid, parts[3], int(parts[4]), int(parts[2]))
+        elif re.fullmatch(r'adm:wheelset:[0-9]{1,15}:[01]', data):
+            db = self.monitor_db()
+            if monitor_panel.available(db):
+                with db:
+                    db.execute("UPDATE referral_targets SET enabled=? WHERE id=? AND site='caser' AND kind='wheel'",
+                               (int(parts[3]), int(parts[2])))
+                self.request_checkpoint()
+            await self.wheels(owner, mid, 'all', 0, int(parts[2]))
+        elif re.fullmatch(r'adm:failures:[0-9]{1,5}', data):
+            answer, rows = monitor_panel.failures(self.monitor_db(), b, int(parts[2]))
+            await self.show(owner, answer, rows, mid, rich=True)
+        elif action in dashboard.SCREENS:
             await self.panel(owner,action,mid)
         elif action=='brand' and len(parts)==4 and parts[2] in dashboard.GROUPS and re.fullmatch(r'[0-9]{1,4}',parts[3]):
             await self.panel(owner,'partners',mid,parts[2],int(parts[3]))
@@ -266,6 +301,20 @@ class Admin:
             if text.startswith('/'):
                 self.set_ui(sender,{})
                 return False
+            if state.get('mode') in ('find', 'caseradd'):
+                self.set_ui(sender, {})
+                if state.get('expires', 0) < time.time():
+                    await self.home(sender)
+                    return True
+                if state['mode'] == 'find':
+                    answer, rows = monitor_panel.search(self, self.monitor_db(), text)
+                else:
+                    answer = monitor_panel.add_profile(self.monitor_db(), text.strip())
+                    self.request_checkpoint()
+                    rows = [[self.button('＋ Ещё профиль', 'caseradd'), self.button('🎡 Колёса', 'wheels:all:0')],
+                            [self.button('⌂ Меню', 'home')]]
+                await self.show(sender, answer, rows)
+                return True
             if state.get('mode')!='add':return False
             if state.get('expires',0)<time.time():
                 await self.home(sender)
@@ -274,19 +323,8 @@ class Admin:
             parts=[cmd,text.strip()]
         reply = HELP
         if cmd == '/status':
-            s = self.app.get('scanner_status', {})
-            age = int(time.time() - s['checkpoint_at']) if s.get('checkpoint_at') else None
-            pending = self.db.execute("SELECT count(*) FROM deliveries WHERE state='pending'").fetchone()[0]
-            twitch_state = {'joining':'подключаю чаты', 'waiting_limit':'ожидание освобождения лимита', 'limited':'часть чатов недоступна из-за лимита', 'connected':'читает чаты', 'connecting':'подключается', 'reconnecting':'восстанавливает связь'}.get(s.get('twitch'), s.get('twitch', 'не запущен'))
-            if s.get('twitch_retry_at'):
-                twitch_state += f" (повтор через {max(0,int(s['twitch_retry_at']-time.time()))} сек.)"
-            reply = (f"📊 Telegram: {s.get('telegram', 'не запущен')}\n"
-                     f"Twitch: {twitch_state} — {s.get('twitch_channels', 0)}/{s.get('twitch_total', 0)} чатов\n"
-                     f"VK: {s.get('vk', 'не запущен')}\n"
-                     f"📷 Фото: { {'ready':'готово', 'processing':'распознаю'}.get(s.get('ocr'), 'нет данных') } · в очереди {s.get('ocr_pending',0)} · отправлено кодов {s.get('ocr_codes_sent',0)}\n"
-                     f"Снимок сканера: {str(age) + ' сек. назад' if age is not None else 'нет данных'}\n"
-                     f"Сохранение бота: {'OK' if self.app.get('checkpoint_healthy') else 'нет подтверждения'}\n"
-                     f"Очередь личной рассылки: {pending}\n/status не доказывает доставку каждого поста.")
+            await self.panel(sender, 'diag', panel_id)
+            return True
         elif cmd == '/jobs':
             rows = self.db.execute('SELECT * FROM admin_jobs ORDER BY id DESC LIMIT 10').fetchall()
             states={'pending':'⏳ В очереди','notify':'📨 Отправляю результат','done':'✅ Завершено'}

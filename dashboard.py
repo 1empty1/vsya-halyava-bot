@@ -4,11 +4,12 @@ from html import escape
 from partner_catalog import BRANDS, GROUPS, UNKNOWN, catalog as partner_groups
 
 from promo_ocr import OCR_CHANNELS
+import monitor_panel
 from scanner_stats import MSK, summary
 
 SITES = {'magic': 'MagicDrop', 'dogdrop': 'DogDrop', '100skins': '100Skins', 'betboom': 'BetBoom',
          'caser': 'Caser', 'upgrader': 'Upgrader', 'cs2gold': 'CS2Gold'}
-SCREENS = {'home', 'sources', 'stats', 'yesterday', 'diag', 'ocr', 'raffles', 'partners', 'settings'}
+SCREENS = {'home', 'sources', 'stats', 'yesterday', 'diag', 'ocr', 'raffles', 'partners', 'settings', 'week', 'audience', 'delivery', 'sites', 'traffic'}
 STATES = {'online': 'в сети', 'connected': 'в сети', 'starting': 'запуск', 'ready': 'готов',
           'reconnecting': 'переподключение', 'unauthorized': 'нет доступа',
           'joining': 'вход в чаты', 'connecting': 'подключение', 'limited': 'ограничение',
@@ -114,11 +115,12 @@ def render(admin, owner, screen, brand=None, page=0):
     channels = f"Telegram  <b>{number('TELEGRAM')}</b>   ·   Twitch  <b>{number('TWITCH')}</b>   ·   VK  <b>{number('VK')}</b>"
     channels += f"\nYouTube  <b>{value('youtube_channels')}</b>"
     totals = f"Промокоды  <b>{amount('promo')}</b>   ·   Розыгрыши  <b>{amount('raffle')}</b>"
+    report = s.get('referrals', {})
     if screen == 'home':
         if not db or any(s.get(k) in (None, 'starting', 'joining', 'connecting') for k in ('telegram','twitch','vk')):
             status = '🕓 Подключение источников'
         elif (any(s[k] not in ('connected','online') for k in ('telegram','twitch','vk'))
-              or not app.get('healthy', True) or not app.get('checkpoint_healthy', True)):
+              or s.get('storage_ok') is False or report.get('cycle_error') or not app.get('healthy', True) or not app.get('checkpoint_healthy', True)):
             status = '🟠 Проверь диагностику'
         elif s.get('twitch_live_unmonitored'):
             status = f"🟠 Вне охвата Twitch · {value('twitch_live_unmonitored')}"
@@ -130,43 +132,83 @@ def render(admin, owner, screen, brand=None, page=0):
         else:
             text += card('📡 Источники', channels, f'Читаем чаты в эфире  <b>{coverage}</b>') + '\n\n'
             text += card('📊 ' + period, totals, f"Повторы ссылок  <b>{amount('repeat')}</b>")
-        rows = [[b('📡 Источники','sources'), b('👥 Пользователи','users:0')],
-                [b('📊 Статистика','stats'), b('🩺 Диагностика','diag')],
-                [b('📷 OCR','ocr'), b('🎁 Розыгрыши','raffles')],
-                [b('🔎 Партнёры','partners'), b('⚙️ Настройки','settings')]]
+        if report.get('finished_at'):
+            enabled = [r for r in monitor_panel.wheel_rows(db) if r['enabled']]
+            live = sum(r['slug'] in report['active'] and not r['fail_count'] for r in enabled)
+            errors = sum(bool(r['fail_count']) for r in enabled)
+            text += f"\n\n🎡 Колёса Caser · активных {live} · ошибок {errors}"
+        if (s.get('youtube_last_scan') or {}).get('failed'):
+            text += f"\n⚠️ YouTube · не проверено {s['youtube_last_scan']['failed']}"
+        rows = [[b('🎡 Колёса Caser','wheels:all:0'), b('🌐 Сайты','sites')],
+                [b('📈 Аналитика','stats'), b('📬 Доставка','delivery')],
+                [b('📡 Источники','sources'), b('👥 Пользователи','users:0')],
+                [b('🩺 Диагностика','diag'), b('⚙️ Настройки','settings')],
+                [b('🔍 Найти пользователя, канал или колесо','find')]]
+    elif screen == 'week':
+        text = monitor_panel.weekly(db, day)
+        rows = [[b('‹ Аналитика','stats'), b('🎁 По сайтам','raffles')]]
+    elif screen == 'audience':
+        text = monitor_panel.audience(admin.db)
+        rows = [[b('👥 Пользователи','users:0'), b('📬 Доставка','delivery')]]
+    elif screen == 'delivery':
+        text = monitor_panel.delivery(admin.db, s)
+        rows = [[b('👥 Подписки','audience'), b('🩺 Диагностика','diag')]]
+    elif screen == 'traffic':
+        from bandwidth import traffic
+        text = card('📶 Исходящий трафик · оценка UTC',
+            f'Сегодня {traffic.day_bytes/1e6:.1f} МБ  ·  Месяц {traffic.month_bytes/1e9:.2f} ГБ',
+            f'Интервал фоновых проверок ×{traffic.factor}',
+            'По сервисам, без сетевых накладных расходов',
+            *(f'{escape(name)}  {size/1e6:.1f} МБ' for name, size in traffic.by_source.most_common()))
+        rows = [[b('‹ Диагностика','diag')]]
+    elif screen == 'sites':
+        text = '🌐 <b>Автопроверка сайтов</b>'
+        if report.get('running'):
+            text += f"\nИдёт проверка · {report['checked']} / {report['total']}"
+        if report.get('cycle_error'):
+            text += '\n⚠️ Цикл прерван · ' + monitor_panel.reason(report['cycle_error'])
+        if report.get('finished_at'):
+            text += f"\nЗавершено · {clock(report['finished_at'])} МСК · {report['seconds']} с"
+            text += f"\nПередано на рассылку · {report.get('published',0)}"
+        else:
+            text += '\nНет завершённого цикла после запуска.'
+        if monitor_panel.available(db):
+            labels = {'wheel': 'колёса', 'profile': 'профили', 'raffle': 'ссылки'}
+            for site, kind, total, checked, failed in db.execute('''SELECT site,kind,count(*),count(last_checked),
+                    sum(fail_count>0) FROM referral_targets WHERE enabled=1 GROUP BY site,kind ORDER BY site,kind'''):
+                text += '\n\n' + card(f"{SITES.get(site,escape(site))} · {labels.get(kind,escape(kind))}",
+                    f'Всего {total} · успешно {checked-failed} · ошибок {failed} · ожидают {total-checked}')
+            text += '\n\nПо последнему ответу каждого адреса. Профили Caser проверяют билеты.'
+        rows = [[b('🎡 Колёса','wheels:all:0'), b('⚠️ Все ошибки','failures:0')],
+                [b('＋ Caser','caseradd'), b('🎁 Находки','raffles')]]
     elif screen == 'sources':
         vk = ', '.join(escape(r[0]) for r in db.execute("SELECT name FROM channels WHERE platform='VK' LIMIT 5")) if db else ''
         text = card('📡 Источники', channels, 'VK · ' + (vk or '—')) + '\n\n' + youtube_card(s)
         rows = [[b('✈️ Telegram','list:tg:0'), b('🟣 Twitch','list:tw:0')],
-                [b('＋ Telegram','add:tg'), b('＋ Twitch','add:tw')], [b('🕘 Операции','jobs')]]
+                [b('🔎 Партнёры Twitch','partners'), b('📷 OCR','ocr')], [b('🕘 Операции','jobs'), b('🔍 Поиск','find')]]
     elif screen in ('stats','yesterday'):
-        total, active, banned = admin.db.execute("""SELECT count(*),count(*) FILTER(WHERE active=1 AND banned=0
-            AND EXISTS(SELECT 1 FROM preferences WHERE user_id=users.id)),count(*) FILTER(WHERE banned=1) FROM users""").fetchone()
         text = card('📊 ' + period, totals, f"Повторы ссылок на розыгрыши  {amount('repeat')}") + '\n\n'
-        text += card('🔑 Сохранённые коды', *(f'{name}  {amount("promo",name.upper())}' for name in ('Telegram','Twitch','VK')))
-        text += '\n\n' + card('👥 Сейчас', f'Пользователи  {total}   ·   С подписками  {active}', f'Заблокированы  {banned}')
-        rows = [[b('‹ Вчера','yesterday') if screen == 'stats' else b('Сегодня ›','stats'), b('🎁 Розыгрыши','raffles')]]
+        text += card('🔑 Сохранённые коды', *(f'{name}  {amount("promo",name.upper())}' for name in ('Telegram','Twitch','VK','Kick')))
+        rows = [[b('‹ Вчера','yesterday') if screen == 'stats' else b('Сегодня ›','stats'), b('📈 7 дней','week')],
+                [b('🎁 По сайтам','raffles'), b('👥 Подписчики','audience')]]
     elif screen == 'diag':
-        pending = admin.db.execute("SELECT count(*) FROM deliveries WHERE state='pending'").fetchone()[0]
         missing = ', '.join(s.get('twitch_missing_live', [])[:10])
-        text = card('🩺 Подключения', *(f'{name}  ·  {state(name.lower())}' for name in ('Telegram','Twitch','VK')))
+        text = card('🩺 Подключения', *(f'{name}  ·  {state(name.lower())}' for name in ('Telegram','Twitch','VK','Kick')))
         text += '\n\n' + card('🟣 Twitch', 'В эфире под наблюдением  ' + coverage,
             f"Все чаты  {value('twitch_channels')} / {value('twitch_limit')}   ·   Вход  {value('twitch_pending')}",
             'Вне охвата  ' + (escape(missing) or value('twitch_live_unmonitored')),
             'Последнее сообщение  ' + clock(s.get('twitch_last_message_at')))
-        text += '\n\n' + card('📬 Доставка', f'В очереди личных сообщений  {pending}',
-            "В очереди группы  " + value('group_pending'),
-            'Webhook  ·  ' + ('повтор' if app.get('healthy') is False else 'в норме'),
-            'Сохранение бота  ·  ' + ('повтор' if app.get('checkpoint_healthy') is False else 'в норме'),
-            'Копия сканера  ' + clock(s.get('checkpoint_at')))
-        from bandwidth import traffic
-        text += '\n\n' + card('📶 Исходящий трафик · оценка UTC',
-            f'Сегодня {traffic.day_bytes/1e6:.1f} МБ  ·  Месяц {traffic.month_bytes/1e9:.2f} ГБ',
-            f'Интервал фоновых проверок ×{traffic.factor}',
-            'По сервисам, без сетевых накладных расходов',
-            *(f'{name}  {size/1e6:.1f} МБ' for name, size in traffic.by_source.most_common()))
-        text += '\n\n' + youtube_card(s)
-        rows = [[b('🕘 Операции','jobs'), b('📷 OCR','ocr')]]
+        text += '\n\n' + card('💾 Сохранение',
+            'Webhook · ' + ('повтор' if app.get('healthy') is False else 'в норме'),
+            'Бот · ' + ('повтор' if app.get('checkpoint_healthy') is False else 'в норме'),
+            'Сканер · ' + ('ошибка · ' if s.get('storage_ok') is False else '') + clock(s.get('checkpoint_at')))
+        last = s.get('youtube_last_scan')
+        if last:
+            total = s.get('youtube_channels', 0)
+            text += f"\n\n▶️ YouTube · {last['ok']} из {total} · Ошибок · {last['failed']}"
+            if total > last['ok'] + last['failed']:
+                text += f"\nНе проверено · {total-last['ok']-last['failed']}"
+        rows = [[b('📶 Трафик','traffic'), b('📷 OCR','ocr')], [b('🌐 Сайты','sites'), b('📡 Источники','sources')]]
     elif screen == 'ocr':
         text = card('📷 Распознавание · ' + state('ocr'), 'Обработка  ' + value('ocr_backend'),
             f"В очереди  {s.get('ocr_pending',0)}   ·   Кодов с запуска  {s.get('ocr_codes_sent',0)}",
@@ -183,23 +225,22 @@ def render(admin, owner, screen, brand=None, page=0):
             cursor = db.execute('SELECT next_raffle_id FROM cs2gold_raffle_monitor WHERE singleton=1').fetchone()
         text = card('🎁 ' + period, *(f'{label}  <b>{amount("raffle",key)}</b>' for key,label in SITES.items()))
         text += '\n\nНовые розыгрыши после фильтра повторов.\nСледующий CS2Gold  ' + (f'№{cursor[0]}' if cursor else '—')
+        rows = [[b('🌐 Проверки сайтов','sites'), b('‹ Аналитика','stats')]]
     elif screen == 'partners':
         text, rows = partners(db,b,brand,page,set(s.get('twitch_live_channels',[])))
     else:
         group_sites = [('betboom', 'BetBoom'), ('upgrader', 'Upgrader'), ('caser', 'Caser')]
-        group_lines = []
         group_buttons = []
         for key, label in group_sites:
             enabled = admin.bot.store.get(f'group_delivery:{key}', '0') == '1'
-            group_lines.append(f"{'✅' if enabled else '🚫'} {label} · {'в общей группе' if enabled else 'только в личке'}")
             group_buttons.append(b(('✅ ' if enabled else '🚫 ') + label, f'group:{key}'))
         text = ('⚙️ <b>Настройки</b>\n\n'
                 'Переключатели ниже управляют только общей группой.\n'
                 'Личные подписки пользователей сохраняются независимо.\n\n'
-                '<b>Общая группа</b>\n' + '\n'.join(group_lines))
+                '✅ В группе   ·   🚫 Только личная рассылка')
         rows = [[b(('' if compact else '✓ ')+'Подробно','view:0'),b(('✓ ' if compact else '')+'Кратко','view:1')],
                 group_buttons,
-                [b('🔔 Мои подписки','subscriptions'),b('🕘 Операции','jobs')]]
+                [b('🔔 Мои подписки','subscriptions')]]
     refresh = f'brand:{brand}:{page}' if brand in GROUPS else screen
     footer = [b('‹ Меню','home')] if screen != 'home' else []
     footer.append(dict(b('↻ Обновить',refresh), style='primary'))

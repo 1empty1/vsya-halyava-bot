@@ -17,11 +17,13 @@ import re
 import sqlite3
 import time
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
+import scanner_stats
 
 log = logging.getLogger("scanner.referral")
 
@@ -89,7 +91,9 @@ def parse_target_url(value: str) -> Target | None:
 def extract_targets(text: str) -> list[Target]:
     found: list[Target] = []
     seen: set[tuple[str, str, str]] = set()
-    for match in URL_PATTERN.finditer(text or ""):
+    # Adjacent entity URLs may arrive without a separating space.
+    text = re.sub(r'(?i)(?<=\S)(?=https?://)', ' ', text or '')
+    for match in URL_PATTERN.finditer(text):
         target = parse_target_url(match.group(0))
         if target and (target.site, target.kind, target.key) not in seen:
             found.append(target)
@@ -116,6 +120,9 @@ class ReferralPoller:
         self._last_sitemap_refresh = 0.0
         self._publish_lock = asyncio.Lock()
         self._initialized = False
+        self.report = {}
+        if isinstance(getattr(msg_queue, 'status', None), dict):
+            msg_queue.status['referrals'] = self.report
 
     def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=30)
@@ -313,11 +320,14 @@ class ReferralPoller:
                 }
                 async with session.get(url, headers=headers) as response:
                     if response.status == 404:
-                        return None
+                        raise LookupError('HTTP 404')
                     if response.status in (403, 429) or response.status >= 500:
                         raise RuntimeError(f"HTTP {response.status}")
                     response.raise_for_status()
-                    return await response.json(content_type=None)
+                    body = await response.json(content_type=None)
+                    if body is None:
+                        raise ValueError('Empty JSON')
+                    return body
             except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
                 last_error = exc
                 if attempt < 2:
@@ -339,10 +349,16 @@ class ReferralPoller:
                 return target, [(target.slug or (item.get("host") or {}).get("page"), item)], False, None
             if target.kind == 'wheel':
                 payload = await self._request_json(session, f'{CASER_API_BASE}/api/w/{target.slug}/state')
+                if payload is None:
+                    raise LookupError('HTTP 404')
                 if not isinstance(payload, dict) or 'raffle' not in payload:
                     raise ValueError('Invalid Caser wheel state')
                 item = payload['raffle']
                 if item is not None and not isinstance(item, dict):
+                    raise ValueError('Invalid Caser wheel raffle')
+                if item is not None and (not item.get('status') or
+                        (self._is_active(item) and not self._item_code(item)) or
+                        any(item.get(k) is not None and not isinstance(item[k], dict) for k in ('skin', 'prize'))):
                     raise ValueError('Invalid Caser wheel raffle')
                 return target, ([(target.slug, item)] if item else []), True, None
             if target.kind == "profile":
@@ -413,6 +429,8 @@ class ReferralPoller:
                 (target.site, identity, url, slug, code, json.dumps(item, ensure_ascii=False), now, now, int(bool(baseline))),
             )
             seen_id = cursor.lastrowid
+            if not baseline:
+                scanner_stats.record(conn, 'raffle', target.site)
             if target.kind != 'wheel':
                 conn.execute(
                     "INSERT OR IGNORE INTO yt_raffles (site,code,state,url,author) VALUES (?,?,?,?,?)",
@@ -433,12 +451,24 @@ class ReferralPoller:
         finally:
             conn.close()
 
+    @staticmethod
+    def error_label(error):
+        # Store only stable classifications, never upstream bodies or URLs.
+        if isinstance(error, asyncio.TimeoutError):
+            return 'Timeout'
+        if isinstance(error, aiohttp.ClientResponseError):
+            return f'HTTP {error.status}'
+        if re.fullmatch(r'HTTP [1-5][0-9]{2}', str(error)) or str(error) in {
+                'Invalid Caser wheel state', 'Invalid Caser wheel raffle', 'Empty JSON'}:
+            return str(error)
+        return type(error).__name__
+
     def _set_target_state(self, target, error=None):
         conn = self._connect()
         try:
             now = time.strftime("%Y-%m-%d %H:%M:%S")
             if error:
-                conn.execute("UPDATE referral_targets SET last_checked=?,fail_count=fail_count+1,last_error=? WHERE site=? AND kind=? AND target_key=?", (now, str(error)[:500], target.site, target.kind, target.key))
+                conn.execute("UPDATE referral_targets SET last_checked=?,fail_count=fail_count+1,last_error=? WHERE site=? AND kind=? AND target_key=?", (now, self.error_label(error), target.site, target.kind, target.key))
             else:
                 conn.execute("UPDATE referral_targets SET last_checked=?,fail_count=0,last_error=NULL,seeded=0 WHERE site=? AND kind=? AND target_key=?", (now, target.site, target.kind, target.key))
             conn.commit()
@@ -447,7 +477,7 @@ class ReferralPoller:
 
     async def _publish(self, event):
         item = event["item"]
-        title = item.get("title") or item.get("skin", {}).get("name") or item.get("name") or "Новый розыгрыш"
+        title = item.get("title") or (item.get("skin") or {}).get("name") or item.get("name") or "Новый розыгрыш"
         source = event["slug"] or "неизвестный профиль"
         site_name = "Upgrader" if event["site"] == "upgrader" else "Caser"
         raffle_type = '\n🎡 Обычное колесо' if event.get('kind') == 'wheel' else ''
@@ -511,7 +541,9 @@ class ReferralPoller:
             rows = conn.execute("SELECT id,site,kind,target_key,target_url,slug,code,seeded FROM referral_targets WHERE enabled=1 ORDER BY id").fetchall()
         finally:
             conn.close()
+        self.report.update(started_at=int(time.time()), total=len(rows), checked=0, running=True)
         if not rows:
+            self.report.update(running=False, active={}, errors={}, seconds=0, finished_at=int(time.time()))
             return 0
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             await self.refresh_sitemap(session)
@@ -525,12 +557,21 @@ class ReferralPoller:
                     next_row += 1
                     row = rows[index]
                     results[index] = (row, await self._poll_target(session, row))
+                    self.report['checked'] += 1
 
             await asyncio.gather(*(worker() for _ in range(min(self.concurrency, len(rows)))))
         fetched_at = time.monotonic()
+        # An owner may pause a wheel while a long batch is in flight.
+        with closing(self._connect()) as db:
+            paused = {r[0] for r in db.execute("SELECT id FROM referral_targets WHERE enabled=0")}
+        results = [(row, result) for row, result in results if row[0] not in paused]
         events = await asyncio.to_thread(self._process_results, results)
         processed_at = time.monotonic()
         wheels = [result for _, result in results if result[0].kind == 'wheel']
+        active = {slug: {'code': self._item_code(item),
+                         'title': str((item.get('skin') or {}).get('name') or item.get('title') or 'Приз не указан')[:120]}
+                  for _, items, _, err in wheels if not err for slug, item in items if self._is_active(item)}
+        errors = {target.slug: self.error_label(err) for target, _, _, err in wheels if err}
         if wheels:
             log.info('Caser wheels checked=%s active=%s failed=%s',
                      len(wheels), sum(self._is_active(item) for _, items, _, _ in wheels for _, item in items),
@@ -543,6 +584,8 @@ class ReferralPoller:
             except Exception as exc:
                 log.warning("raffle delivery failed site=%s code=%s: %s", event["site"], event["code"], exc)
         finished_at = time.monotonic()
+        self.report.update(running=False, finished_at=int(time.time()), seconds=round(finished_at-poll_started, 1),
+                           active=active, errors=errors, published=published, cycle_error=None)
         log.info("poll timings targets=%s fetch=%.3fs sqlite=%.3fs publish=%.3fs total=%.3fs",
                  len(rows), fetched_at-poll_started, processed_at-fetched_at,
                  finished_at-processed_at, finished_at-poll_started)
@@ -558,7 +601,8 @@ class ReferralPoller:
                     log.info("published %s automatically discovered raffles", count)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                self.report.update(running=False, cycle_error=self.error_label(exc))
                 log.exception("referral poll cycle failed")
             await asyncio.sleep(max(1, self.interval - (time.monotonic() - started)))
 

@@ -68,6 +68,61 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('📡 Источники', (await self.click('view:1'))['text'])
         self.assertIn('📡 Источники', (await self.click('view:0'))['text'])
 
+
+    def prepare_wheels(self):
+        from referral_poller import ReferralPoller
+        self.db.execute('CREATE TABLE raffles(site,raffle_id,raffle_url,channel,first_seen,last_seen)')
+        self.db.commit()
+        poller = ReferralPoller(self.scan.path, None, None)
+        poller.initialize()
+        self.db.execute("UPDATE referral_targets SET fail_count=3,last_error='HTTP 404' WHERE kind='wheel' AND slug='sheva'")
+        self.db.commit()
+        self.bot.admin.app['scanner_status']['referrals'] = {
+            'finished_at': 1797296467, 'seconds': 201, 'checked': 202, 'total': 202,
+            'active': {'csr': {'code': 'AB1234', 'title': '<Knife>'}}}
+
+    async def test_wheel_controls_are_owner_only_and_keep_tickets(self):
+        self.prepare_wheels()
+        result = await self.click('wheels:errors:0')
+        self.assertIn('sheva', str(result))
+        self.assertIn('404', result['text'])
+        self.assertIn('sheva', (await self.click('failures:0'))['text'])
+        self.assertIn('Caser', (await self.click('sites'))['text'])
+        self.assertIn('активных 1', (await self.click('home'))['text'])
+        self.assertIn('&lt;Knife&gt;', (await self.click('wheels:active:0'))['text'])
+        key = self.db.execute("SELECT id FROM referral_targets WHERE kind='wheel' AND slug='sheva'").fetchone()[0]
+        self.assertTrue((await self.click(f'wheelset:{key}:0', 2))['show_alert'])
+        await self.click(f'wheelset:{key}:0')
+        await self.click(f'wheelset:{key}:0')
+        self.assertEqual(dict(self.db.execute("SELECT kind,enabled FROM referral_targets WHERE slug='sheva'")),
+                         {'profile': 1, 'wheel': 0})
+        self.assertIn('sheva', str(await self.click('wheels:paused:0')))
+        await self.click(f'wheelset:{key}:1')
+        self.assertEqual(self.db.execute("SELECT enabled FROM referral_targets WHERE id=?", (key,)).fetchone()[0], 1)
+
+    async def test_add_caser_profile_and_search(self):
+        self.prepare_wheels()
+        async def send(value):
+            await self.bot.update({'message':{'message_id':8,'from':{'id':1},'chat':{'id':1,'type':'private'},'text':value}})
+        await self.click('caseradd')
+        await send('https://evil.example/csr')
+        self.assertNotIn('evil', str(self.bot.api.call_args))
+        await self.click('caseradd')
+        await send('https://raffles.caser.gg/newhost/r/ABC123')
+        self.assertEqual({r[0] for r in self.db.execute("SELECT kind FROM referral_targets WHERE slug='newhost'")}, {'wheel','profile'})
+        await self.click('find')
+        await send('newhost')
+        self.assertIn('newhost',str(self.bot.api.call_args))
+
+    async def test_week_audience_and_delivery(self):
+        record(self.db, 'promo', 'TELEGRAM', 17)
+        self.bot.store.toggle(10, 'caser')
+        self.bot.store.enqueue(-1, 1, {'caser'})
+        self.bot.store.finish(self.bot.store.pending()[0]['id'], 'sent')
+        self.assertIn('17', (await self.click('week'))['text'])
+        self.assertIn('Caser · 1', (await self.click('audience'))['text'])
+        self.assertIn('Отправлено · 1', (await self.click('delivery'))['text'])
+
     async def test_partner_groups(self):
         self.db.executemany("INSERT INTO channels VALUES(?,'TWITCH')",
                             [(f'new_{i:02}',) for i in range(11)] + [(' #NEW_00 ',)])
