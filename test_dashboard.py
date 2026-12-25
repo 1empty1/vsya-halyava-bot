@@ -123,6 +123,15 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Caser · 1', (await self.click('audience'))['text'])
         self.assertIn('Отправлено · 1', (await self.click('delivery'))['text'])
 
+    async def test_separate_site_progress_and_rate_limit(self):
+        self.bot.admin.app['scanner_status']['referrals'] = {
+            'running': True, 'total': 200, 'checked': 90, 'upgrader': {
+                'running': True, 'checked': 52, 'total': 920, 'hits_429': 2, 'remaining_429': 8,
+                'previous_429': 50, 'requests': 54, 'saved_requests': 1, 'retry_at': 4102444800}}
+        text = (await self.click('sites'))['text']
+        for part in ('Caser', 'Upgrader', '52 / 920', '90 / 200', 'Пауза', '50 → 8'):
+            self.assertIn(part, text)
+
     async def test_partner_groups(self):
         self.db.executemany("INSERT INTO channels VALUES(?,'TWITCH')",
                             [(f'new_{i:02}',) for i in range(11)] + [(' #NEW_00 ',)])

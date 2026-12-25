@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from html import escape
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import os
@@ -101,6 +102,55 @@ def extract_targets(text: str) -> list[Target]:
     return found
 
 
+def retry_seconds(value, now):
+    """Parse Retry-After in delta seconds or HTTP date form."""
+    if not value:
+        return None
+    try:
+        if value.strip().isdigit():
+            return int(value)
+        return max(0, parsedate_to_datetime(value).timestamp() - now)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+class UpgraderPacer:
+    """Shared spacing and server-directed pauses across all Upgrader URLs."""
+    def __init__(self, report, gap):
+        self.report = report
+        self.minimum = self.gap = gap
+        self.next_at = 0.0
+        self.lock = asyncio.Lock()
+        self.successes = 0
+        self.backoff = 30
+
+    async def wait(self):
+        async with self.lock:
+            while (delay := self.next_at - time.monotonic()) > 0:
+                await asyncio.sleep(delay)
+            self.next_at = time.monotonic() + self.gap
+            self.report.update(gap=round(self.gap, 2), retry_at=0,
+                               requests=self.report.get('requests', 0) + 1)
+
+    def limited(self, header):
+        self.successes = 0
+        delay = retry_seconds(header, time.time())
+        delay = max(5, delay) if delay else self.backoff
+        self.backoff = min(300, self.backoff * 2)
+        self.gap = min(max(5, self.minimum), self.gap * 1.7)
+        self.next_at = max(self.next_at, time.monotonic() + delay)
+        self.report.update(hits_429=self.report.get('hits_429', 0) + 1,
+                           gap=round(self.gap, 2), retry_at=int(time.time()+self.next_at-time.monotonic()+1))
+        log.warning('Upgrader HTTP 429 pause=%.1fs gap=%.2fs', delay, self.gap)
+
+    def success(self):
+        self.successes += 1
+        if self.successes >= 120:
+            self.backoff = 30
+            self.gap = max(self.minimum, self.gap * 0.95)
+            self.successes = 0
+
+
 class ReferralPoller:
     """Poll known targets and publish each newly observed active raffle once."""
 
@@ -117,10 +167,12 @@ class ReferralPoller:
         self.timeout = aiohttp.ClientTimeout(total=max(5, int(os.getenv("REFERRAL_HTTP_TIMEOUT", "12"))))
         self.sitemap_url = os.getenv("UPGRADER_SITEMAP_URL", "https://raffles.upgrader.vip/sitemap.xml")
         self.sitemap_interval = max(300, int(os.getenv("REFERRAL_SITEMAP_INTERVAL", "900")))
-        self._last_sitemap_refresh = 0.0
+        self._last_sitemap_refresh = float("-inf")
         self._publish_lock = asyncio.Lock()
         self._initialized = False
-        self.report = {}
+        self.report = {'upgrader': {}}
+        self.pacer = UpgraderPacer(self.report['upgrader'], max(0.5, float(os.getenv('UPGRADER_REQUEST_GAP', '0.7'))))
+        self.caser_interval = max(self.interval, int(os.getenv('CASER_POLL_INTERVAL', '180')))
         if isinstance(getattr(msg_queue, 'status', None), dict):
             msg_queue.status['referrals'] = self.report
 
@@ -297,7 +349,12 @@ class ReferralPoller:
             return 0
         self._last_sitemap_refresh = now
         try:
+            await self.pacer.wait()
             async with session.get(self.sitemap_url, headers={"Accept": "application/xml,text/xml,*/*", "User-Agent": "Mozilla/5.0"}) as response:
+                if response.status == 429:
+                    self.pacer.limited(response.headers.get('Retry-After'))
+                    self._last_sitemap_refresh = float("-inf")
+                    return 0
                 response.raise_for_status()
                 body = await response.read()
             targets = await asyncio.to_thread(self._store_sitemap, body)
@@ -310,6 +367,7 @@ class ReferralPoller:
 
     async def _request_json(self, session, url):
         last_error = None
+        upgrader = urlsplit(url).hostname in UPGRADER_HOSTS
         for attempt in range(3):
             try:
                 headers = {
@@ -318,7 +376,13 @@ class ReferralPoller:
                     "Referer": url.split("/api/", 1)[0] + "/",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
                 }
+                if upgrader:
+                    await self.pacer.wait()
                 async with session.get(url, headers=headers) as response:
+                    if upgrader and response.status == 429:
+                        self.pacer.limited(response.headers.get('Retry-After'))
+                        last_error = RuntimeError('HTTP 429')
+                        continue
                     if response.status == 404:
                         raise LookupError('HTTP 404')
                     if response.status in (403, 429) or response.status >= 500:
@@ -327,6 +391,8 @@ class ReferralPoller:
                     body = await response.json(content_type=None)
                     if body is None:
                         raise ValueError('Empty JSON')
+                    if upgrader:
+                        self.pacer.success()
                     return body
             except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
                 last_error = exc
@@ -339,7 +405,10 @@ class ReferralPoller:
         try:
             if target.site == "upgrader" and target.kind == "profile":
                 payload = await self._request_json(session, f"https://raffles.upgrader.vip/api/hosts/{target.slug}")
-                items = (payload or {}).get("active") or []
+                if not isinstance(payload, dict) or not isinstance(payload.get('active'), list):
+                    raise ValueError('Missing active list')
+                items = payload['active'] + [item for item in (payload.get('finished') or [])
+                    if isinstance(item, dict) and item.get('status') == 'finished']
                 host = (payload or {}).get("host") or {}
                 slug = (host.get("page") or target.slug or "").lower()
                 return target, [(slug, item) for item in items if isinstance(item, dict)], True, None
@@ -520,7 +589,11 @@ class ReferralPoller:
                     continue
                 # A code endpoint reveals its owner. Register it so future
                 # giveaways can be found through the profile endpoint.
+                if target.kind == 'profile' and not self._is_active(item):
+                    continue
                 owner = (item.get("host") or {}).get("page") if target.site == "upgrader" else slug
+                if target.kind != 'raffle' and owner == target.slug:
+                    owner = None
                 if owner:
                     profile_url = (
                         f"https://raffles.upgrader.vip/{owner}"
@@ -534,19 +607,82 @@ class ReferralPoller:
             self._set_target_state(target)
         return events
 
-    async def poll_once(self):
+    def _targets(self, site):
+        with closing(self._connect()) as db:
+            return db.execute("""SELECT id,site,kind,target_key,target_url,slug,code,seeded,last_error
+                FROM referral_targets WHERE enabled=1 AND site=?
+                ORDER BY (kind='profile') DESC, (last_error IS 'HTTP 429') DESC, last_checked, id""",
+                (site,)).fetchall()
+
+    async def _deliver_events(self, events):
+        published = 0
+        for event in events:
+            try:
+                await self._publish(event)
+                published += 1
+            except Exception as exc:
+                log.warning("raffle delivery failed site=%s code=%s: %s", event["site"], event["code"], exc)
+        return published
+
+    async def _poll_upgrader(self):
+        started = time.monotonic()
+        report = self.report['upgrader']
+        report.update(started_at=int(time.time()), running=True, checked=0, total=0, requests=0,
+                      hits_429=0, published=0, failed=0, saved_requests=0, cycle_error=None,
+                      profiles_ok=0, profiles_checked=0, profiles_total=0)
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            await self.refresh_sitemap(session)
+            rows = await asyncio.to_thread(self._targets, 'upgrader')
+            previous = sum(row[8] == 'HTTP 429' for row in rows)
+            report.update(total=len(rows), profiles_total=sum(row[2]=='profile' for row in rows),
+                          previous_429=previous, remaining_429=previous)
+            # A profile contains active and recent finished draws. Reuse only
+            # explicit code matches from this pass. Unlisted codes are fetched.
+            known = {}
+            for row in rows:
+                code = row[6]
+                if row[2] == 'raffle' and code in known:
+                    target = Target(*row[1:7])
+                    slug, item = known[code]
+                    result = (target, [(slug, item)], False, None)
+                    report['saved_requests'] += 1
+                else:
+                    result = await self._poll_target(session, row)
+                target, items, _, error = result
+                if error is None:
+                    for slug, item in items:
+                        key = self._item_code(item)
+                        if key and (self._is_active(item) or item.get('status') == 'finished'):
+                            known[key] = (slug, item)
+                # Save and deliver as results arrive, even if a later URL has
+                # to wait for Retry-After. Never hide a failed target.
+                events = await asyncio.to_thread(self._process_results, [(row, result)])
+                report['published'] += await self._deliver_events(events)
+                report['checked'] += 1
+                report['failed'] += int(error is not None)
+                report['remaining_429'] += int(str(error) == 'HTTP 429') - int(row[8] == 'HTTP 429')
+                if target.kind == 'profile':
+                    report['profiles_checked'] += 1
+                    report['profiles_ok'] += int(error is None)
+        report.update(running=False, finished_at=int(time.time()), seconds=round(time.monotonic()-started, 1))
+        report['last'] = {k: v for k, v in report.items() if k != 'last'}
+        log.info('Upgrader profiles=%s/%s checked=%s requests=%s reused=%s HTTP429=%s remaining=%s failed=%s elapsed=%ss',
+                 report['profiles_ok'], report['profiles_total'], report['checked'], report['requests'],
+                 report['saved_requests'], report['hits_429'], report['remaining_429'], report['failed'], report['seconds'])
+        return report['published']
+
+    async def poll_once(self, site=None):
+        if site is None:
+            return sum(await asyncio.gather(self.poll_once('upgrader'), self.poll_once('caser')))
+        if site == 'upgrader':
+            return await self._poll_upgrader()
         poll_started = time.monotonic()
-        conn = self._connect()
-        try:
-            rows = conn.execute("SELECT id,site,kind,target_key,target_url,slug,code,seeded FROM referral_targets WHERE enabled=1 ORDER BY id").fetchall()
-        finally:
-            conn.close()
+        rows = await asyncio.to_thread(self._targets, 'caser')
         self.report.update(started_at=int(time.time()), total=len(rows), checked=0, running=True)
         if not rows:
             self.report.update(running=False, active={}, errors={}, seconds=0, finished_at=int(time.time()))
             return 0
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
-            await self.refresh_sitemap(session)
             results = [None] * len(rows)
             next_row = 0
 
@@ -576,13 +712,7 @@ class ReferralPoller:
             log.info('Caser wheels checked=%s active=%s failed=%s',
                      len(wheels), sum(self._is_active(item) for _, items, _, _ in wheels for _, item in items),
                      sum(error is not None for _, _, _, error in wheels))
-        published = 0
-        for event in events:
-            try:
-                await self._publish(event)
-                published += 1
-            except Exception as exc:
-                log.warning("raffle delivery failed site=%s code=%s: %s", event["site"], event["code"], exc)
+        published = await self._deliver_events(events)
         finished_at = time.monotonic()
         self.report.update(running=False, finished_at=int(time.time()), seconds=round(finished_at-poll_started, 1),
                            active=active, errors=errors, published=published, cycle_error=None)
@@ -591,18 +721,22 @@ class ReferralPoller:
                  finished_at-processed_at, finished_at-poll_started)
         return published
 
-    async def run(self):
-        self.initialize()
+    async def _run_site(self, site, interval):
+        report = self.report['upgrader'] if site == 'upgrader' else self.report
         while True:
             started = time.monotonic()
             try:
-                count = await self.poll_once()
+                count = await self.poll_once(site)
                 if count:
-                    log.info("published %s automatically discovered raffles", count)
+                    log.info("published %s automatically discovered raffles on %s", count, site)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.report.update(running=False, cycle_error=self.error_label(exc))
-                log.exception("referral poll cycle failed")
-            await asyncio.sleep(max(1, self.interval - (time.monotonic() - started)))
+                report.update(running=False, cycle_error=self.error_label(exc))
+                log.exception("referral poll cycle failed on %s", site)
+            await asyncio.sleep(max(1, interval - (time.monotonic() - started)))
 
+    async def run(self):
+        self.initialize()
+        await asyncio.gather(self._run_site('upgrader', self.interval),
+                             self._run_site('caser', self.caser_interval))

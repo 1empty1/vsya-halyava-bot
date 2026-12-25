@@ -120,7 +120,8 @@ def render(admin, owner, screen, brand=None, page=0):
         if not db or any(s.get(k) in (None, 'starting', 'joining', 'connecting') for k in ('telegram','twitch','vk')):
             status = '🕓 Подключение источников'
         elif (any(s[k] not in ('connected','online') for k in ('telegram','twitch','vk'))
-              or s.get('storage_ok') is False or report.get('cycle_error') or not app.get('healthy', True) or not app.get('checkpoint_healthy', True)):
+              or s.get('storage_ok') is False or report.get('cycle_error') or report.get('upgrader', {}).get('cycle_error')
+              or not app.get('healthy', True) or not app.get('checkpoint_healthy', True)):
             status = '🟠 Проверь диагностику'
         elif s.get('twitch_live_unmonitored'):
             status = f"🟠 Вне охвата Twitch · {value('twitch_live_unmonitored')}"
@@ -163,15 +164,22 @@ def render(admin, owner, screen, brand=None, page=0):
         rows = [[b('‹ Диагностика','diag')]]
     elif screen == 'sites':
         text = '🌐 <b>Автопроверка сайтов</b>'
-        if report.get('running'):
-            text += f"\nИдёт проверка · {report['checked']} / {report['total']}"
-        if report.get('cycle_error'):
-            text += '\n⚠️ Цикл прерван · ' + monitor_panel.reason(report['cycle_error'])
-        if report.get('finished_at'):
-            text += f"\nЗавершено · {clock(report['finished_at'])} МСК · {report['seconds']} с"
-            text += f"\nПередано на рассылку · {report.get('published',0)}"
-        else:
-            text += '\nНет завершённого цикла после запуска.'
+        for title, stats in [('Upgrader', report.get('upgrader', {})), ('Caser', report)]:
+            lines = []
+            if stats.get('running'):
+                lines.append(f"Проверено · {stats['checked']} / {stats['total']}")
+            if stats.get('cycle_error'):
+                lines.append('⚠️ Цикл прерван · ' + monitor_panel.reason(stats['cycle_error']))
+            if stats.get('finished_at'):
+                lines.append(f"Последний обход · {clock(stats['finished_at'])} МСК · {stats['seconds']} с")
+                lines.append(f"Передано на рассылку · {stats.get('last', stats).get('published', 0)}")
+            if title == 'Upgrader' and stats.get('previous_429') is not None:
+                lines += [f"Запросов · {stats['requests']}   Без повторного запроса · {stats['saved_requests']}",
+                          f"Ответов 429 за обход · {stats['hits_429']}",
+                          f"Адресов с 429 · {stats['previous_429']} → {stats['remaining_429']}"]
+                if stats.get('retry_at', 0) > now.timestamp():
+                    lines.append('⏳ Пауза до ' + clock(stats['retry_at']) + ' МСК')
+            text += '\n\n' + card(title, *(lines or ['Ожидание проверки']))
         if monitor_panel.available(db):
             labels = {'wheel': 'колёса', 'profile': 'профили', 'raffle': 'ссылки'}
             for site, kind, total, checked, failed in db.execute('''SELECT site,kind,count(*),count(last_checked),

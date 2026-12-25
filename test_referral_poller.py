@@ -7,7 +7,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from referral_poller import ReferralPoller, Target, extract_targets, parse_target_url
 
@@ -281,6 +281,95 @@ class ReferralPollerTests(unittest.TestCase):
             result = asyncio.run(poller._poll_target(None, (1, 'caser', 'wheel', 'csr',
                                   'https://raffles.caser.new/csr', 'csr', None, 1)))
         self.assertIsNotNone(result[3])
+
+    def test_upgrader_retry_after_and_global_gate(self):
+        import referral_poller as rp
+        self.assertEqual(rp.retry_seconds("120", 0), 120)
+        self.assertEqual(rp.retry_seconds("Thu, 01 Jan 1970 00:01:00 GMT", 10), 50)
+        self.assertIsNone(rp.retry_seconds("oops", 10))
+        gate = rp.UpgraderPacer({}, 0.5)
+        now = [10.0]
+        async def sleep(seconds):
+            now[0] += seconds
+        async def run():
+            await gate.wait()
+            await gate.wait()
+            self.assertEqual(now[0], 10.5)
+            gate.limited('90')
+            gate.limited('1')
+            await gate.wait()
+            self.assertGreaterEqual(now[0], 100.5)
+            self.assertGreater(gate.gap, 0.5)
+            gate.limited(None)
+            await gate.wait()
+            self.assertGreaterEqual(now[0], 130.5)
+        with patch('referral_poller.time', monotonic=lambda: now[0], time=lambda: now[0]), \
+                patch('referral_poller.asyncio.sleep', side_effect=sleep):
+            asyncio.run(run())
+
+    def test_only_upgrader_shares_the_429_pause(self):
+        poller = ReferralPoller(self.path, None, None)
+        session = MagicMock()
+        def reply(status):
+            cm = MagicMock()
+            result = cm.__aenter__.return_value
+            result.status = status
+            result.headers = {'Retry-After': '78'}
+            result.raise_for_status = MagicMock()
+            result.json = AsyncMock(return_value={'active': []})
+            return cm
+        session.get.side_effect = [reply(429), reply(200), reply(200)]
+        with patch.object(poller.pacer, 'wait', new=AsyncMock()) as wait, \
+                patch.object(poller.pacer, 'limited') as limited:
+            asyncio.run(poller._request_json(session, 'https://raffles.upgrader.vip/api/hosts/jj'))
+            asyncio.run(poller._request_json(session, 'https://raffles.caser.new/api/w/jj/state'))
+        self.assertEqual(wait.await_count, 2)
+        limited.assert_called_once_with('78')
+
+    def test_profile_data_replaces_redundant_detail_requests(self):
+        personal = []
+        poller = ReferralPoller(self.path, None, None, personal_enqueue=lambda *args: personal.append(args))
+        poller.initialize()
+        poller.register_url('https://raffles.upgrader.vip/creator', seeded=False)
+        with closing(poller._connect()) as db:
+            for code in ('LIVE12','DONE12','EXTRA1','creator/r/EXTRA1'):
+                url = 'https://raffles.upgrader.vip/' + (code if '/' in code else 'r/'+code)
+                poller._insert_target(db, parse_target_url(url), seeded=True)
+            db.execute("UPDATE referral_targets SET last_error='HTTP 429',fail_count=3")
+            db.commit()
+        calls = []
+        async def fetch(session, url):
+            calls.append(url)
+            if '/hosts/' in url:
+                return {'active':[{'code':'LIVE12','status':'active'}],
+                        'finished':[{'code':'DONE12','status':'finished'}]}
+            return {'raffle':{'code':'EXTRA1','status':'finished'}}
+        with patch.object(poller,'_request_json',side_effect=fetch), patch.object(poller,'refresh_sitemap',new=AsyncMock()):
+            self.assertEqual(asyncio.run(poller.poll_once('upgrader')), 1)
+        self.assertEqual(len(calls),2)
+        self.assertTrue(calls[-1].endswith('/EXTRA1'))
+        self.assertEqual(len(personal),1)
+        report = poller.report['upgrader']
+        self.assertEqual((report['checked'],report['saved_requests'],report['remaining_429']), (5,3,0))
+        self.assertEqual(report['previous_429'],5)
+        with closing(poller._connect()) as db:
+            self.assertEqual(db.execute("SELECT sum(fail_count) FROM referral_targets").fetchone()[0],0)
+
+    def test_failed_profile_keeps_baseline_and_detail_fallback(self):
+        poller = ReferralPoller(self.path, None, None)
+        poller.initialize()
+        poller.register_url('https://raffles.upgrader.vip/creator')
+        poller.register_url('https://raffles.upgrader.vip/r/ABC123')
+        async def fetch(session,url):
+            if '/hosts/' in url:
+                raise RuntimeError('HTTP 429')
+            return {'raffle':{'code':'ABC123','status':'finished'}}
+        with patch.object(poller,'_request_json',side_effect=fetch), patch.object(poller,'refresh_sitemap',new=AsyncMock()):
+            asyncio.run(poller.poll_once('upgrader'))
+        with closing(poller._connect()) as db:
+            result = db.execute("SELECT seeded,last_error FROM referral_targets WHERE kind='profile'").fetchone()
+            self.assertEqual(result,(1,'HTTP 429'))
+        self.assertEqual(poller.report['upgrader']['remaining_429'],1)
 
     def test_wheel_changes_receive_distinct_personal_delivery_keys(self):
         personal = []

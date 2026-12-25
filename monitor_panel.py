@@ -90,7 +90,7 @@ def wheel_view(db, report, button, mode='all', page=0, selected=None):
     else:
         lines.append('Жду первый полный цикл после запуска.')
     if report.get('running'):
-        lines.append(f"Проверка всех сайтов · {report['checked']} / {report['total']}")
+        lines.append(f"Проверка Caser · {report['checked']} / {report['total']}")
     if report.get('cycle_error'):
         lines.append('⚠️ Цикл прерван · ' + reason(report['cycle_error']))
     if mode == 'errors':
