@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 import feed
+import harrydropper
 import scanner_stats
 
 CHANNELS = json.loads(Path(__file__).with_name('youtube_channels.json').read_text(encoding='utf8'))
@@ -29,6 +30,7 @@ INTERVAL = 600
 
 
 def raffles(text):
+    yield from harrydropper.giveaways(text)
     for m in LINK.finditer(text):
         site = m[2].lower()
         if m[3].lower() in SITES[site]:
@@ -315,7 +317,7 @@ class Monitor:
         if rows and self.outbox is None:
             await self.persist()
         for site, code, video, url, author in rows:
-            text = feed.raffle(site.capitalize(), url, 'YOUTUBE', author,
+            text = feed.raffle(feed.raffle_site(site), url, 'YOUTUBE', author,
                                'https://www.youtube.com/watch?v='+video)
             if self.outbox is None:
                 await self.send(text)

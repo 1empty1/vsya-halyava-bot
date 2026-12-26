@@ -36,6 +36,13 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
             'message':{'message_id':4, 'chat':{'id':user,'type':'private'}}}})
         return self.bot.api.call_args.kwargs
 
+    async def test_kick_diagnostics_per_chat(self):
+        self.bot.admin.app['scanner_status'].update(
+            kick='partial', kick_channels={'helin139ban': 'online', 'nem3c': 'retrying'})
+        text = (await self.click('diag'))['text']
+        self.assertIn('helin139ban · в сети', text)
+        self.assertIn('nem3c · повтор подключения', text)
+
     async def test_youtube_status(self):
         status = self.bot.admin.app['scanner_status']
         self.assertIn('Нет данных сканера', (await self.click('sources'))['text'])

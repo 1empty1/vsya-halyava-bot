@@ -13,11 +13,12 @@ from pathlib import Path
 import aiohttp
 
 CATEGORIES = {'betboom': 'BetBoom', 'upgrader': 'Upgrader', 'caser': 'Caser',
+              'harrydropper': 'HarryDropper',
               'magicdrop': 'Magic Drop', 'dogdrop': 'DogDrop', '100skins': '100Skins', 'jabka': 'Жабка'}
 log = logging.getLogger('halyava')
 
 
-FEED_HEADER = re.compile(r'^(?:🪄 (MagicDrop) · Промокоды|🎡 (BetBoom) · Колесо фрибетов|🎁 (MagicDrop|DogDrop|100Skins|Caser|Upgrader) · Розыгрыш)\n')
+FEED_HEADER = re.compile(r'^(?:🪄 (MagicDrop) · Промокоды|🎡 (BetBoom) · Колесо фрибетов|🎁 (MagicDrop|DogDrop|HarryDropper|100Skins|Caser|Upgrader) · Розыгрыш)\n')
 
 
 PAIR = '🎁 Розыгрыши\n'
@@ -48,6 +49,7 @@ def classify(text):
         'betboom': r'\bbetboom\b', 'upgrader': r'\bupgrader\b',
         'caser': r'\bcaser\b', 'magicdrop': r'\bMD-[A-Z0-9*?]+|magic[\s.-]*drop',
         'dogdrop': r'\bdogdrop\b',
+        'harrydropper': r'\bharrydropper\b',
         'jabka': r'jabka|жабк',
     }.items():
         if re.search(pattern, header, re.I):

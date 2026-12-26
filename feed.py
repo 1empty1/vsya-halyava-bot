@@ -95,6 +95,10 @@ def source(platform, name, url=None):
     return '✈️ Telegram · ' + anchor(name, url)
 
 
+def raffle_site(site):
+    return {'betboom': 'BetBoom', 'harrydropper': 'HarryDropper'}.get(site, site.capitalize())
+
+
 def raffle(site, url, platform, name, origin=None):
     wheel = site == 'BetBoom'
     heading = '🎡 <b>BetBoom · Колесо фрибетов</b>' if wheel else f'🎁 <b>{site} · Розыгрыш</b>'

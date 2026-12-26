@@ -1617,8 +1617,7 @@ async def start_scanners(msg_queue, runtime=None):
     if runtime is not None and runtime.get('session') is not None:
         import kick_reader
 
-        def kick_links(text):
-            channel = kick_reader.NAME
+        def kick_links(text, channel):
             added = 0
             if 'magic-drop.win' in text.lower():
                 added += magic_giveaways.enqueue(text, 'KICK', channel)

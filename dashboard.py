@@ -8,9 +8,11 @@ import monitor_panel
 from scanner_stats import MSK, summary
 
 SITES = {'magic': 'MagicDrop', 'dogdrop': 'DogDrop', '100skins': '100Skins', 'betboom': 'BetBoom',
+         'harrydropper': 'HarryDropper',
          'caser': 'Caser', 'upgrader': 'Upgrader', 'cs2gold': 'CS2Gold'}
 SCREENS = {'home', 'sources', 'stats', 'yesterday', 'diag', 'ocr', 'raffles', 'partners', 'settings', 'week', 'audience', 'delivery', 'sites', 'traffic'}
 STATES = {'online': 'в сети', 'connected': 'в сети', 'starting': 'запуск', 'ready': 'готов',
+          'partial': 'частично', 'retrying': 'повтор подключения',
           'reconnecting': 'переподключение', 'unauthorized': 'нет доступа',
           'joining': 'вход в чаты', 'connecting': 'подключение', 'limited': 'ограничение',
           'waiting_limit': 'ожидание лимита'}
@@ -215,6 +217,8 @@ def render(admin, owner, screen, brand=None, page=0):
     elif screen == 'diag':
         missing = ', '.join(s.get('twitch_missing_live', [])[:10])
         text = card('🩺 Подключения', *(f'{name}  ·  {state(name.lower())}' for name in ('Telegram','Twitch','VK','Kick')))
+        for name, status in s.get('kick_channels', {}).items():
+            text += f'\n  {escape(name)} · {STATES.get(status, "—")}'
         text += '\n\n' + card('🟣 Twitch', 'В эфире под наблюдением  ' + coverage,
             f"Все чаты  {value('twitch_channels')} / {value('twitch_limit')}   ·   Вход  {value('twitch_pending')}",
             'Вне охвата  ' + (escape(missing) or value('twitch_live_unmonitored')),

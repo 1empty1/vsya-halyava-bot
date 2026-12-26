@@ -5,6 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from telethon.extensions.html import parse
+
+import bot
+import partner_catalog
 import raffle_delivery as delivery
 import youtube_monitor as yt
 from test_youtube_monitor import xml, page, CA, UP
@@ -23,6 +27,62 @@ class GroupDelivery(unittest.IsolatedAsyncioTestCase):
         self.send = AsyncMock()
         self.save = AsyncMock()
         self.queue = delivery.Outbox(self.path, self.send, self.save)
+
+    async def test_harrydropper_examples_and_repeated_id_after_restart(self):
+        base = 'https://harrydropper.io/giveaway/'
+        first = base + '1848?from=%D0%B0%D0%B7%D0%B0%D0%B4%D0%B1%D0%B5%D0%BA'
+        second = base + '1854?from=%EF%BC%AE%F0%9D%90%8E%E2%9C%98%F0%9D%90%B2'
+        origin = 'https://t.me/azazelzy/5944'
+        self.assertEqual(self.queue.raffles(first, 'TELEGRAM', 'azazelzy', [], origin), 1)
+        self.assertEqual(self.queue.raffles(second, 'TWITCH', 'noxy_qqq', []), 1)
+        restarted = delivery.Outbox(self.path, self.send, self.save)
+        self.assertEqual(restarted.raffles(base+'01848/?from=Nem3c', 'KICK', 'nem3c', []), 0)
+        await restarted.flush()
+        posts = [call.args[0] for call in self.send.await_args_list]
+        self.assertEqual(len(posts), 2)
+        for url in (first, second, origin, 'https://twitch.tv/noxy_qqq'):
+            self.assertTrue(any(url in post for post in posts))
+        for post in posts:
+            text, entities = parse(post)
+            self.assertTrue(bot.is_scanner_post(text))
+            self.assertEqual(bot.classify(text), {'harrydropper'})
+            self.assertIn(entities[-1].url, {first, second})
+        store = bot.Store(self.path.with_name('bot.db'))
+        self.addCleanup(store.db.close)
+        store.ensure_user(1)
+        self.assertNotIn('harrydropper', store.preferences(1))
+        store.toggle(1, 'harrydropper')
+        self.assertIn('harrydropper', store.preferences(1))
+
+    def test_harrydropper_rejects_ads_and_invalid_paths(self):
+        for url in ('harrydropper.io/?pid=532', 'evil.harrydropper.io/giveaway/42',
+                    'harrydropper.io.fake/giveaway/42', 'harrydropper.io/giveaway/42x',
+                    'harrydropper.io/giveaway/42/next', 'harrydropper.io/giveaway/0',
+                    'https://other.site/harrydropper.io/giveaway/42'):
+            self.assertFalse(list(delivery.links(url)), url)
+        text = '(www.harrydropper.io/giveaway/42?utm=1&from=Иван) harrydropper.io/giveaway/42'
+        self.assertEqual(list(delivery.links(text)), [
+            ('harrydropper', 'id:42', 'https://harrydropper.io/giveaway/42?from=%D0%98%D0%B2%D0%B0%D0%BD')])
+        campaign = 'https://click.open-case-welcome.com/MEfUKJ55?sub_id1=twitch'
+        self.assertFalse(list(delivery.links(campaign)))
+        self.assertEqual(partner_catalog.classify({'description': campaign}), {'HarryDropper'})
+        self.assertFalse(partner_catalog.classify({'description': campaign.replace('MEfUKJ55', 'xyz')}))
+
+    async def test_harrydropper_youtube_shares_ids_with_chats(self):
+        first = 'https://harrydropper.io/giveaway/1848'
+        second = 'https://harrydropper.io/giveaway/1854'
+        monitor = yt.Monitor(self.db, None, None, self.save, {'telegram':'online'}, outbox=self.queue)
+        monitor.start -= 300
+        self.queue.raffles(first, 'KICK', 'nem3c', [])
+        monitor.read = AsyncMock(side_effect=[(xml(first+' '+second), {}), (page(), {})])
+        await monitor.scan('test', 'user')
+        await monitor.deliver()
+        self.assertEqual(self.queue.raffles(second+'?from=x', 'TWITCH', 'foo', []), 0)
+        await self.queue.flush()
+        posts = [call.args[0] for call in self.send.await_args_list]
+        self.assertEqual(len(posts), 2)
+        self.assertTrue(any('YouTube' in post and second in post and 'HarryDropper' in post for post in posts))
+        self.assertTrue(any('https://kick.com/nem3c' in post and first in post for post in posts))
 
     async def test_cross_platform_and_domain(self):
         q = self.queue

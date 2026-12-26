@@ -8,6 +8,7 @@ import sqlite3
 import time
 
 import feed
+import harrydropper
 import scanner_stats
 import youtube_monitor
 
@@ -19,6 +20,8 @@ LINK = re.compile(
 
 
 def links(text):
+    for site, code, url in harrydropper.giveaways(text):
+        yield site, 'id:' + code, url
     for match in LINK.finditer(text):
         site = match['site'].lower()
         host = match['host'].lower()
@@ -126,7 +129,7 @@ class Outbox:
             accepted = []
             for site, key, url in items:
                 if reserve(db, name, site, key, url):
-                    accepted.append({'site': 'BetBoom' if site == 'betboom' else site.capitalize(), 'url': url})
+                    accepted.append({'site': feed.raffle_site(site), 'url': url})
             # Keep enabled sites in the public outbox. Disabled sites bypass the
             # group and are queued directly for users who selected that site.
             enabled = [item for item in accepted if self.group_enabled(item['site'].lower())]

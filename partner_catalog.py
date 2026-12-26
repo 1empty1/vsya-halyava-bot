@@ -17,6 +17,7 @@ DOMAINS = {
     'Caser': 'caser.to caser.one caser.gg casergg.com',
     '100Skins': '100skin.sh 100skins.com 100skins.gg',
     'DogDrop': 'dogdrop.io dogd.gg dogd.to',
+    'HarryDropper': 'harrydropper.io',
     'Jabka': 'jabka.to jabka.skin playjabka.com jabka.link jabka.pro jabka.cc',
     'CS2Gold': 'cs2.gold cs2gld.com',
 }
@@ -33,6 +34,9 @@ def classify(user):
     domains = {'.'.join(host.lower().split('.')[-2:])
                for field in fields if field for host in LINK.findall(field)}
     result = {HOSTS[d] for d in domains if d in HOSTS}
+    if any(re.search(r'(?<![\w./@=-])(?:https?://)?click\.open-case-welcome\.com/MEfUKJ55(?=[?#\s]|$)', field)
+           for field in fields if field):
+        result.add('HarryDropper')
     if any(re.fullmatch(r'100skins?\.(?:[a-z]{2,63}|xn--[a-z0-9-]+)', d) for d in domains):
         result.add('100Skins')
     return result
