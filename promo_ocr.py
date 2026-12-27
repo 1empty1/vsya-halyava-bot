@@ -77,7 +77,7 @@ def puzzle_order(codes, caption):
     for item in codes:
         if isinstance(item,dict) and 'chests' in item and 'barrels' in item:
             item['hint'] = hint
-            item['code'] = item[hint or 'chests']
+            item['code'] = item[hint] if hint else None
     return codes
 
 
@@ -278,10 +278,14 @@ class PhotoPromos:
             return result['codes']
 
     async def publish(self,codes,post_id,username,title,chat_id=None,photos=None,caption=""):
+        # Keep unresolved puzzles out of the clipboard and promo history.
+        selected = [c for c in codes if not isinstance(c, dict) or c.get('code')]
+        unresolved = len(selected) != len(codes)
+        codes = selected
         records={c['code']:c.get('case','') for c in codes if isinstance(c,dict)}
         values=[c['code'] if isinstance(c,dict) else c for c in codes]
         new=list(dict.fromkeys(c for c in values if c not in self.seen))
-        if not new:return
+        if not new and not unresolved:return
         link=f'https://t.me/{username}/{post_id}' if username else (f'https://t.me/c/{str(chat_id).removeprefix("-100")}/{post_id}' if chat_id else '')
         import feed
         display=list(dict.fromkeys(values)) if photos else new
@@ -291,16 +295,13 @@ class PhotoPromos:
             terms = feed.caption_terms(caption, records.get(code))
             block = feed.promo_block(code, records.get(code), case_url, terms=terms)
             item = next((c for c in codes if isinstance(c,dict) and c.get('code')==code), {})
-            if 'chests' in item and 'barrels' in item:
+            if item.get('hint') in ('chests', 'barrels'):
                 labels = {'chests':'Сундуки', 'barrels':'Бочки'}
-                hint = item.get('hint')
-                order = ('barrels','chests') if hint=='barrels' else ('chests','barrels')
-                choices = []
-                for key in order:
-                    label = labels[key] + (' · по подсказке' if key==hint else '')
-                    choices.append(f"{label}  <code>{html.escape(item[key])}</code>")
-                block = block.replace(f'🔑 <code>{code}</code>', '\n'.join(choices), 1)
+                hint = item['hint']
+                block = block.replace('🔑 <code>', f'{labels[hint]} · по подсказке  <code>', 1)
             lines.append(block)
+        if unresolved:
+            lines.append('Подсказка неясна. Проверь символы на оригинальной картинке.')
         text=feed.magic_post('TELEGRAM', title or username or chat_id, link, lines,
                              '📷 Распознано с картинки · Проверь 0/O и 1/I')
         if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
@@ -393,7 +394,7 @@ class PhotoPromos:
                         ocr_wait_seconds=round(start-queued_at, 2),
                         ocr_total_seconds=round(finished-queued_at, 2))
                 log.info('Photo OCR chat=%s post=%s codes=%s elapsed=%.1fs queue=%.3fs publish=%.3fs telegram_message_id=%s',
-                         chat_id,key[1],len({c['code'] if isinstance(c,dict) else c for c in codes}),
+                         chat_id,key[1],len({c['code'] if isinstance(c,dict) else c for c in codes} - {None}),
                          finished-start,start-queued_at,finished-send_started,published_id)
             except asyncio.CancelledError:raise
             except Exception as exc:
