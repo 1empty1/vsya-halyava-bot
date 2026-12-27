@@ -89,6 +89,7 @@ traffic = Traffic()
 def trace():
     config = aiohttp.TraceConfig()
     hosts = {'api.telegram.org': 'Telegram API', 'cs2.gold': 'CS2Gold',
+             'harrydropper.io': 'HarryDropper',
              'api.vk.com': 'VK', 'www.youtube.com': 'YouTube',
              'api.groq.com': 'OCR', 'gql.twitch.tv': 'Twitch',
              'id.twitch.tv': 'Twitch', 'irc-ws.chat.twitch.tv': 'Twitch'}

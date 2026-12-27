@@ -1635,6 +1635,17 @@ async def start_scanners(msg_queue, runtime=None):
                           save_giveaways, msg_queue.status, outbox=outbox)
         tasks.append(asyncio.create_task(youtube.run(), name='youtube-raffles'))
 
+        from harry_monitor import HarryMonitor, enable_owner_once
+        owners = runtime['bot'].admin.owners
+        if enable_owner_once(runtime['store'], owners):
+            runtime['persist_event'].set()
+            timing_log.info('HarryDropper owner subscription enabled')
+        harry = HarryMonitor(runtime['scanner_store'].db, runtime['session'], outbox,
+                             save_giveaways, msg_queue.status)
+        harry.summary['owner_enabled'] = any(
+            'harrydropper' in runtime['store'].preferences(uid) for uid in owners)
+        tasks.append(asyncio.create_task(harry.run(), name='harrydropper-private'))
+
         raffle_monitor = CS2GoldRaffleMonitor(
             DB_PATH,
             lambda raffle_id: fetch_cs2gold_raffle(runtime['session'], raffle_id),

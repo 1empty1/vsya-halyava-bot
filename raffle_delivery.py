@@ -120,6 +120,20 @@ class Outbox:
                 put(db, body)
         self.wake.set()
 
+    def harry_private(self, code, body):
+        # A stable key in the bot DB also protects against a scanner checkpoint replay.
+        if self.personal_enqueue is None:
+            raise RuntimeError('Personal delivery is unavailable')
+        return self.personal_enqueue(body, {'harrydropper'}, 'harrydropper:' + str(code))
+
+    def harry_site(self, db, code, name, body):
+        url = 'https://harrydropper.io/giveaway/' + str(code)
+        with db:
+            if not reserve(db, name, 'harrydropper', 'id:' + str(code), url):
+                return False
+            self.harry_private(code, body)
+        return True
+
     def raffles(self, text, platform, name, wheels, origin=None):
         items = list(links(text)) + [('betboom', key, url) for key, url in wheels]
         if not items:
@@ -127,9 +141,14 @@ class Outbox:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             accepted = []
+            personal_count = 0
             for site, key, url in items:
                 if reserve(db, name, site, key, url):
-                    accepted.append({'site': feed.raffle_site(site), 'url': url})
+                    if site == 'harrydropper':
+                        self.harry_private(key[3:], feed.raffle('HarryDropper', url, platform, name, origin))
+                        personal_count += 1
+                    else:
+                        accepted.append({'site': feed.raffle_site(site), 'url': url})
             # Keep enabled sites in the public outbox. Disabled sites bypass the
             # group and are queued directly for users who selected that site.
             enabled = [item for item in accepted if self.group_enabled(item['site'].lower())]
@@ -148,7 +167,7 @@ class Outbox:
             if enabled:
                 self.wake.set()
             log.info('Queued raffles source=%s count=%d', platform, len(accepted))
-        return len(accepted)
+        return len(accepted) + personal_count
 
     async def flush(self):
         async with self.lock:
@@ -168,7 +187,12 @@ class Outbox:
                         break
                     try:
                         sending = time.monotonic()
-                        await asyncio.wait_for(self.send(body, token), timeout=45)
+                        # Old deployments may have left a public HarryDropper post pending.
+                        if site == 'harrydropper' or body.startswith('🎁 <b>HarryDropper ·'):
+                            old_code = code or next(harrydropper.giveaways(body))[1]
+                            self.harry_private(old_code, body)
+                        else:
+                            await asyncio.wait_for(self.send(body, token), timeout=45)
                     except Exception as exc:
                         wait = getattr(exc, 'seconds', 0) or 0
                         delay = max(wait, min(300, 2 ** min(attempts, 9)))

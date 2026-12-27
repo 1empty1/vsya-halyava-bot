@@ -319,15 +319,20 @@ class Monitor:
         for site, code, video, url, author in rows:
             text = feed.raffle(feed.raffle_site(site), url, 'YOUTUBE', author,
                                'https://www.youtube.com/watch?v='+video)
-            if self.outbox is None:
+            if site == 'harrydropper':
+                if self.outbox is None:
+                    continue
+                self.outbox.harry_private(code, text)
+            elif self.outbox is None:
                 await self.send(text)
             with self.db:
-                if self.outbox is not None:
+                queued = self.outbox is not None and site != 'harrydropper'
+                if queued:
                     from raffle_delivery import put
                     put(self.db, text, site, code)
                     self.outbox.wake.set()
                 self.db.execute('UPDATE yt_raffles SET state=? WHERE site=? AND code=?',
-                                ('queued' if self.outbox is not None else 'sent', site, code))
+                                ('queued' if queued else 'sent', site, code))
                 scanner_stats.record(self.db, 'raffle', site)
             await self.persist()
             log.info('YouTube %s %s %s video=%s', 'queued' if self.outbox else 'delivered', site, code, video)

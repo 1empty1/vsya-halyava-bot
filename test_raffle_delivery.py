@@ -26,7 +26,9 @@ class GroupDelivery(unittest.IsolatedAsyncioTestCase):
         delivery.init(self.db)
         self.send = AsyncMock()
         self.save = AsyncMock()
-        self.queue = delivery.Outbox(self.path, self.send, self.save)
+        self.personal = []
+        self.queue = delivery.Outbox(self.path, self.send, self.save,
+                                     personal_enqueue=lambda *args: self.personal.append(args))
 
     async def test_harrydropper_examples_and_repeated_id_after_restart(self):
         base = 'https://harrydropper.io/giveaway/'
@@ -35,10 +37,12 @@ class GroupDelivery(unittest.IsolatedAsyncioTestCase):
         origin = 'https://t.me/azazelzy/5944'
         self.assertEqual(self.queue.raffles(first, 'TELEGRAM', 'azazelzy', [], origin), 1)
         self.assertEqual(self.queue.raffles(second, 'TWITCH', 'noxy_qqq', []), 1)
-        restarted = delivery.Outbox(self.path, self.send, self.save)
+        restarted = delivery.Outbox(self.path, self.send, self.save,
+                                    personal_enqueue=lambda *args: self.personal.append(args))
         self.assertEqual(restarted.raffles(base+'01848/?from=Nem3c', 'KICK', 'nem3c', []), 0)
         await restarted.flush()
-        posts = [call.args[0] for call in self.send.await_args_list]
+        self.send.assert_not_awaited()
+        posts = [body for body, sites, key in self.personal if sites == {'harrydropper'}]
         self.assertEqual(len(posts), 2)
         for url in (first, second, origin, 'https://twitch.tv/noxy_qqq'):
             self.assertTrue(any(url in post for post in posts))
@@ -79,7 +83,8 @@ class GroupDelivery(unittest.IsolatedAsyncioTestCase):
         await monitor.deliver()
         self.assertEqual(self.queue.raffles(second+'?from=x', 'TWITCH', 'foo', []), 0)
         await self.queue.flush()
-        posts = [call.args[0] for call in self.send.await_args_list]
+        self.send.assert_not_awaited()
+        posts = [body for body, sites, key in self.personal if sites == {'harrydropper'}]
         self.assertEqual(len(posts), 2)
         self.assertTrue(any('YouTube' in post and second in post and 'HarryDropper' in post for post in posts))
         self.assertTrue(any('https://kick.com/nem3c' in post and first in post for post in posts))
