@@ -1649,8 +1649,9 @@ async def start_scanners(msg_queue, runtime=None):
         raffle_monitor = CS2GoldRaffleMonitor(
             DB_PATH,
             lambda raffle_id: fetch_cs2gold_raffle(runtime['session'], raffle_id),
-            send_group_notification,
+            send_queued,
             persist_state=save_giveaways,
+            status=msg_queue.status,
         )
         tasks.append(asyncio.create_task(
             raffle_monitor.run(), name='cs2gold-raffle-monitor'))
