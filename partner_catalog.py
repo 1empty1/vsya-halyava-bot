@@ -13,8 +13,8 @@ DOMAINS = {
     'BetBoom': 'betboom.ru betboom.bet betboom.com betboom-link.ru betboompass.com cyberbb.ru bbsport.su tennisbb.ru sportbb.site',
     'MagicDrop': 'magic-drop.win magicdrop.link',
     'DAST': 'dast.skin dast.cc dastskin.cc',
-    'Upgrader': 'upgrader.art upgrader.vip upgrader.gg upgrader.pro upgrader.life upgrader.is upgrader.best upgrader.new upg.gg',
-    'Caser': 'caser.to caser.one caser.gg casergg.com',
+    'Upgrader': 'upgrader.art upgrader.vip upgrader.gg upgrader.pro upgrader.life upgrader.is upgrader.best upgrader.new upgrader.org upg.gg',
+    'Caser': 'caser.to caser.one caser.gg caser.new casergg.com',
     '100Skins': '100skin.sh 100skins.com 100skins.gg',
     'DogDrop': 'dogdrop.io dogd.gg dogd.to',
     'HarryDropper': 'harrydropper.io',
@@ -65,10 +65,12 @@ async def refresh(db, session):
     now = int(time.time())
     recent = {r[0] for r in db.execute('SELECT login FROM partner_profiles WHERE checked>?', (now-86400,))}
     pending = sorted(tracked(db) - recent)
-    for i in range(0, len(pending), 20):
+    # Larger Twitch batches can return an incomplete set of partner panels.
+    batch_size = 5
+    for i in range(0, len(pending), batch_size):
         if i:
             await asyncio.sleep(2)
-        batch = pending[i:i+20]
+        batch = pending[i:i+batch_size]
         queries = [{'query': QUERY, 'variables': {'login': name}} for name in batch]
         async with session.post('https://gql.twitch.tv/gql', headers={'Client-Id':'kimne78kx3ncx6brgo4mv6wki5h1ko'},
                                 json=queries, timeout=15) as response:
@@ -79,7 +81,8 @@ async def refresh(db, session):
         rows = []
         for name, result in zip(batch, results):
             user = (result.get('data') or {}).get('user')
-            if result.get('errors') or not user or user.get('login','').lower() != name:
+            if (result.get('errors') or not user or user.get('login','').lower() != name
+                    or not isinstance(user.get('panels'), list)):
                 continue
             rows.append((name, ' '.join(sorted(classify(user))), now))
         with db:

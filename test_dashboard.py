@@ -185,6 +185,28 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('С известными сайтами — <b>1</b>', (await self.click('partners'))['text'])
         self.assertEqual(partner_catalog.classify({'description':'caser.gg.fake.com skinboost.gg'}), set())
 
+    async def test_partner_batch_and_incomplete_panels(self):
+        self.db.execute("DELETE FROM channels")
+        names = [f'partner{i}' for i in range(6)]
+        self.db.executemany("INSERT INTO channels VALUES(?,'TWITCH')", [(n,) for n in names])
+        self.db.execute("CREATE TABLE partner_profiles(login TEXT PRIMARY KEY, sites TEXT, checked INTEGER)")
+        self.db.execute("INSERT INTO partner_profiles VALUES('partner5','DogDrop',0)")
+        session = MagicMock()
+        response = session.post.return_value.__aenter__.return_value
+        response.raise_for_status = MagicMock()
+        panels = [{'linkURL': 'https://raffles.caser.new/test'},
+                  {'linkURL': 'https://upgrader.org/ru'}]
+        response.json.side_effect = [
+            [{'data': {'user': {'login': n, 'panels': panels}}} for n in names[:5]],
+            [{'data': {'user': {'login': names[5], 'panels': None}}}],
+        ]
+        await partner_catalog.refresh(self.db, session)
+        self.assertEqual([len(call.kwargs['json']) for call in session.post.call_args_list], [5, 1])
+        groups = partner_catalog.catalog(self.db)
+        self.assertEqual(groups['Caser'], names[:5])
+        self.assertEqual(groups['Upgrader'], names[:5])
+        self.assertEqual(groups['DogDrop'], names[5:])
+
     async def test_unauthorized(self):
         self.assertTrue((await self.click('stats',2))['show_alert'])
         self.assertEqual(self.bot.api.await_count,1)
