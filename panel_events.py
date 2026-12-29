@@ -37,6 +37,11 @@ class Journal:
 
     def received(self, origin, start, age):
         if origin:
+            previous = self.incoming.get(origin)
+            if previous and age is not None and previous[1] is not None:
+                # A late push for the same version must not overwrite the faster arrival.
+                if abs((start - age) - (previous[0] - previous[1])) < .5 and previous[0] <= start:
+                    return
             self.incoming[origin] = (start, age)
             if len(self.incoming) > 1000:
                 self.incoming.popitem(last=False)
@@ -86,6 +91,10 @@ class Journal:
                 stages['Отправка'] = round(now - sending, 2)
                 if received and age is not None and status == 'Отправлено':
                     event['seconds'] = round(now - received + max(0, age), 2)
+            if (kind == 'Промокоды' and site == 'MagicDrop' and original and audience == 'Группа'
+                    and status == 'Отправлено' and queued is None and 'seconds' in event):
+                log.info('TG promo confirmed origin=%s elapsed=%.3fs', original.removeprefix('https://t.me/'),
+                         event['seconds'])
             self.events.appendleft(event)
             self.dirty = True
             settings = self.app['panel_controls'].settings

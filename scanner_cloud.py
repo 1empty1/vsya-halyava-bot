@@ -16,6 +16,7 @@ from bandwidth import trace, traffic
 from queue import Queue
 from twitchio.ext import commands
 from telethon import TelegramClient, events
+from recent_dialogs import RecentDialogs
 from telegram_runtime import MeteredConnection, SourceIndex, priority_history, monitor_loop
 import os
 from telegram_runtime import ChatResolver, TimedTelegramClient, supervise_telegram, setup_timing_log, event_age, telegram_status
@@ -1352,7 +1353,9 @@ async def start_scanners(msg_queue, runtime=None):
         if not chat:
             return
         chat_id = str(event.chat_id)
-        if wake_comment_watchers(event.chat_id):
+        via = ('dialogs' if getattr(event, 'from_dialogs', False) else
+               'backup' if getattr(event, 'from_history', False) else 'push')
+        if via != 'dialogs' and wake_comment_watchers(event.chat_id):
             msg_queue.put('[TELEGRAM] Новый комментарий - проверяю подсказку\n')
         chat_username = getattr(chat, 'username', None)
         chat_title = getattr(chat, 'title', None)
@@ -1364,6 +1367,8 @@ async def start_scanners(msg_queue, runtime=None):
             return
         is_target = bool(configured_keys.intersection(event_keys))
         if _chat_key(event.chat_id) == _chat_key(JABKA_CHAT_ID) or (chat_username or '').lower() == JABKA_CHAT_USERNAME:
+            if via == 'dialogs':
+                return
             chat_text = telegram_message_text(event.message)
             chat_links_src, _ = inline_entity_links(event.message)
             msg_id = event.message.id
@@ -1406,25 +1411,26 @@ async def start_scanners(msg_queue, runtime=None):
             if journal:
                 journal.received(origin, received_at, age)
             link_src, link_labels = inline_entity_links(event.message)
-            register_referral_urls(text + ' ' + link_src)
-            if photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels):
-                logging.getLogger('promo-ocr').info(
-                    'Photo OCR received chat=%s post=%s age=%s lookup=%.3fs',
-                    event.chat_id, post_id, round(age, 3) if age is not None else 'unknown',
-                    time.monotonic() - received_at)
-            # Giveaway URLs are commonly hidden behind the participation button.
-            # Include button URLs in the live path just as backfill already does.
-            magic_giveaways.enqueue(text + ' ' + link_src + ' ' + telegram_buttons(event.message),
-                                    'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
-            dogdrop_giveaways.enqueue(text + ' ' + link_src + ' ' + telegram_buttons(event.message), 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
-            raffle_text = text + ' ' + link_src + ' ' + telegram_buttons(event.message)
-            if TG_FORWARD_GROUP and outbox.raffles(
-                    raffle_text, 'TELEGRAM', chat_username or chat_title or str(chat_id),
-                    extract_betboom_raffles(raffle_text), origin):
-                timing_log.info('DETECT raffle chat=%s post=%s elapsed=%.3fs',
-                                event.chat_id, post_id, time.monotonic() - received_at)
+            if via != 'dialogs':
+                register_referral_urls(text + ' ' + link_src)
+                if photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels):
+                    logging.getLogger('promo-ocr').info(
+                        'Photo OCR received chat=%s post=%s age=%s lookup=%.3fs',
+                        event.chat_id, post_id, round(age, 3) if age is not None else 'unknown',
+                        time.monotonic() - received_at)
+                # Giveaway URLs are commonly hidden behind the participation button.
+                # Include button URLs in the live path just as backfill already does.
+                magic_giveaways.enqueue(text + ' ' + link_src + ' ' + telegram_buttons(event.message),
+                                        'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
+                dogdrop_giveaways.enqueue(text + ' ' + link_src + ' ' + telegram_buttons(event.message), 'TELEGRAM', chat_username or chat_title or chat_id, origin=origin)
+                raffle_text = text + ' ' + link_src + ' ' + telegram_buttons(event.message)
+                if TG_FORWARD_GROUP and outbox.raffles(
+                        raffle_text, 'TELEGRAM', chat_username or chat_title or str(chat_id),
+                        extract_betboom_raffles(raffle_text), origin):
+                    timing_log.info('DETECT raffle chat=%s post=%s elapsed=%.3fs',
+                                    event.chat_id, post_id, time.monotonic() - received_at)
             md_matches = [m.group().upper() for m in PROMO_PATTERN.finditer(text)]
-            if is_jabka_source(chat_username, event.chat_id):
+            if via != 'dialogs' and is_jabka_source(chat_username, event.chat_id):
                 other_codes = [c for c in extract_promo_codes(text) if not c.startswith('MD-')]
             else:
                 other_codes = []
@@ -1438,11 +1444,11 @@ async def start_scanners(msg_queue, runtime=None):
             matches = ordered_matches
             if matches:
                 logging.getLogger('promo.timing').info(
-                    'TG promo source=%s post=%s via=%s age=%s lookup=%.3fs parse=%.3fs edited=%s',
+                    'TG promo source=%s post=%s via=%s age=%s lookup=%.3fs parse=%.3fs edited=%s magic=%s',
                     chat_username or chat_id, post_id,
-                    'backup' if getattr(event,'from_history',False) else 'push',
+                    via,
                     round(age,3) if age is not None else None, resolved_at-received_at,
-                    time.monotonic()-resolved_at, bool(getattr(event.message,'edit_date',None)))
+                    time.monotonic()-resolved_at, bool(getattr(event.message,'edit_date',None)), bool(md_matches))
                 decrypted_codes = {}
                 for code in matches:
                     if '*' in code or '?' in code:
@@ -1533,7 +1539,8 @@ async def start_scanners(msg_queue, runtime=None):
                                 tg_msg = feed.magic_post('TELEGRAM', display_name, origin, blocks, note, site=site)
                                 outbox.enqueue([tg_msg])
                                 logging.getLogger('promo.timing').info(
-                                    'TG promo queued post=%s elapsed=%.3fs', post_id, time.monotonic()-received_at)
+                                    'TG promo queued post=%s elapsed=%.3fs source=%s via=%s site=%s',
+                                    post_id, time.monotonic()-received_at, chat_username or chat_id, via, site)
                             if unresolved and comments_client is not None:
 
                                 async def _send_resolved(resolved, votes_count):
@@ -1639,6 +1646,13 @@ async def start_scanners(msg_queue, runtime=None):
         await photo_promos.recover(ocr_source_enabled)
 
     tasks = [asyncio.create_task(magic_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(dogdrop_giveaways.run(tg_client, TG_FORWARD_GROUP, save_giveaways)), asyncio.create_task(referral_poller.run()), asyncio.create_task(recover_photos_when_online()), asyncio.create_task(photo_promos.run()), asyncio.create_task(chat_resolver.warm(tg_client)), asyncio.create_task(supervise_platform('TWITCH', lambda: run_twitch_reader(twitch_bot), msg_queue)), asyncio.create_task(supervise_telegram(tg_client, msg_queue)), asyncio.create_task(supervise_platform('VK', lambda: vk_scanner(msg_queue, tg_client, outbox), msg_queue))]
+
+    def dialog_promo(message):
+        return bool(PROMO_PATTERN.search(telegram_message_text(message)))
+
+    if runtime is not None and os.getenv('TG_RECENT_DIALOGS', '1') != '0':
+        dialogs = RecentDialogs(tg_client, msg_queue.status, ocr_source_enabled, dialog_promo, tg_handler)
+        tasks.append(asyncio.create_task(dialogs.run(), name='telegram-recent-dialogs'))
     tasks.append(asyncio.create_task(monitor_loop(), name='scanner-loop-monitor'))
     tasks.append(asyncio.create_task(priority_history(
         tg_client, chat_resolver, ocr_source_enabled, tg_handler,
