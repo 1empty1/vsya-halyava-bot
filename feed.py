@@ -135,6 +135,13 @@ def magic_post(platform, name, origin, blocks, note='', logs=None, site='MagicDr
     return text
 
 
+def magic_delivery_key(text):
+    """Use the visible Telegram text, identical before sending and on group echo."""
+    if text.startswith(('🪄 MagicDrop · Промокоды\n', '🔓 MagicDrop · Код расшифрован\n')):
+        return 'magic-text:' + ' '.join(text.split())
+    return None
+
+
 def parse_queue(message):
     # Pending messages from earlier releases are already plain text.
     from telethon.extensions.html import parse

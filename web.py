@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 import aiohttp
@@ -132,12 +133,9 @@ async def startup(app):
     await asyncio.to_thread(app['snapshot_db'].init_rows)
     from migrate_state import migrate
     await asyncio.to_thread(migrate, app['snapshot_db'])
-    checkpoint = Checkpoints(app['snapshot_db'], 'bot')
-    app['checkpoint'] = checkpoint
+    from scanner_host import restore_current
     path = Path(os.getenv('DATA_PATH', '/tmp/halyava/bot.sqlite3'))
-    for suffix in ('-wal', '-shm'):
-        Path(str(path)+suffix).unlink(missing_ok=True)
-    await checkpoint.restore(path)
+    app['checkpoint'] = await restore_current(app['snapshot_db'], path, 'bot')
     store = Store(path)
     app['store'] = store
     bot = Bot(os.environ['BOT_TOKEN'], store, int(os.environ['SOURCE_CHAT_ID']), [int(x) for x in os.environ['SCANNER_SENDER_IDS'].split(',')])
@@ -210,59 +208,107 @@ DELIVERY_FALLBACK = 3.0
 SEND_INTERVAL = 0.1
 
 
+MAX_IN_FLIGHT = 6
+MAX_STARTS_PER_SECOND = 20
+
+
 async def deliver(app):
-    # Only one worker consumes these rows. All SQLite operations are synchronous
-    # on this event loop. Never keep the webhook lock across Telegram I/O.
+    # One dispatcher reserves each recipient until the request finishes. MagicDrop
+    # can start during ordinary sends, without two workers picking the same row.
     bot, store = app['bot'], app['store']
-    next_send = 0.0
-    while True:
+    active = {}
+    starts = deque()
+    next_regular = next_copy = blocked = 0.0
+
+    async def send(row, magic):
+        nonlocal blocked
         try:
-            rows = await bot.wait_for_delivery(DELIVERY_FALLBACK)
-            if not rows:
-                continue
-            for row in rows[:10]:
-                delay = next_send - time.monotonic()
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                # Stop/ban may have cancelled this batch during the previous send.
-                current = store.db.execute("SELECT 1 FROM deliveries WHERE id=? AND state='pending'",
-                                           (row['id'],)).fetchone()
-                if not current:
-                    continue
-                if not store.still_wanted(row):
-                    store.finish(row['id'], 'cancelled')
-                    continue
-                started = time.monotonic()
-                next_send = started + SEND_INTERVAL
-                queued = time.time() - row['queued_at'] if row['queued_at'] else None
-                try:
-                    await bot.send_delivery(row)
-                    store.finish(row['id'], 'sent')
-                    if queued is not None:
-                        log.info('[DM] post=%s queue_ms=%.0f api_ms=%.0f retries=%s',
-                                 row['message_id'], queued * 1000, (time.monotonic()-started)*1000, row['attempts'])
-                except APIError as exc:
-                    if exc.code == 403:
-                        store.stop(row['user_id'])
-                    elif exc.code == 400:
-                        store.finish(row['id'], 'failed')
-                        log.warning('Source post unavailable for copying')
-                    else:
-                        store.retry(row['id'], exc.retry_after or 30)
-                        if exc.code == 429:
-                            app['persist_event'].set()
-                            await asyncio.sleep(exc.retry_after or 30)
-                            break
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    store.retry(row['id'], 30)
+            current = store.db.execute("SELECT 1 FROM deliveries WHERE id=? AND state='pending'",
+                                       (row['id'],)).fetchone()
+            if not current:
+                return
+            if not store.still_wanted(row):
+                store.finish(row['id'], 'cancelled')
+                return
+            started = time.monotonic()
+            queued = time.time() - row['queued_at'] if row['queued_at'] else None
+            try:
+                await bot.send_delivery(row)
+                store.finish(row['id'], 'sent')
+                if queued is not None:
+                    log.info('[DM] post=%s queue_ms=%.0f api_ms=%.0f retries=%s route=%s',
+                             row['message_id'], queued * 1000, (time.monotonic()-started)*1000,
+                             row['attempts'], ('magic-direct' if row['body'] else 'magic-copy')
+                             if magic else 'regular')
+            except APIError as exc:
+                if exc.code == 403:
+                    store.stop(row['user_id'])
+                elif exc.code == 400:
+                    store.finish(row['id'], 'failed')
+                    log.warning('Telegram rejected delivery post=%s', row['message_id'])
+                else:
+                    store.retry(row['id'], exc.retry_after or 30)
+                    if exc.code == 429:
+                        blocked = max(blocked, time.monotonic() + (exc.retry_after or 30))
+                        log.warning('DM rate limited retry_after=%s', exc.retry_after or 30)
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                store.retry(row['id'], 30)
+        finally:
             app['persist_event'].set()
-            app['healthy'] = True
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            app['healthy'] = False
-            log.warning('Delivery will retry: %s', type(exc).__name__)
-            await asyncio.sleep(DELIVERY_FALLBACK)
+            bot.delivery_ready.set()
+
+    try:
+        while True:
+            try:
+                bot.delivery_ready.clear()
+                for uid, (task, _) in list(active.items()):
+                    if task.done():
+                        del active[uid]
+                        task.result()
+                        app['healthy'] = True
+                now = time.monotonic()
+                while starts and starts[0] <= now - 1:
+                    starts.popleft()
+                ready = max(blocked, starts[0] + 1 if len(starts) >= MAX_STARTS_PER_SECOND else 0)
+                delay = DELIVERY_FALLBACK
+                if ready > now:
+                    delay = ready - now
+                elif len(active) < MAX_IN_FLIGHT:
+                    regular_busy = any(not magic for _, magic in active.values())
+                    for row in store.pending(prioritize_magic=True):
+                        uid = row['user_id']
+                        if uid in active:
+                            continue
+                        magic = row['categories'] == '["magicdrop"]'
+                        if not magic and regular_busy:
+                            break
+                        due = (0 if row['body'] else next_copy) if magic else next_regular
+                        if due > now:
+                            delay = min(delay, due - now)
+                            break
+                        if not magic:
+                            next_regular = now + SEND_INTERVAL
+                            regular_busy = True
+                        elif not row['body']:
+                            next_copy = now + min(.04, SEND_INTERVAL)
+                        starts.append(now)
+                        active[uid] = (asyncio.create_task(send(row, magic)), magic)
+                        if len(active) >= MAX_IN_FLIGHT or len(starts) >= MAX_STARTS_PER_SECOND:
+                            break
+                try:
+                    await asyncio.wait_for(bot.delivery_ready.wait(), delay)
+                except asyncio.TimeoutError:
+                    pass
+            except Exception as exc:
+                app['healthy'] = False
+                log.warning('Delivery will retry: %s', type(exc).__name__)
+                await asyncio.sleep(DELIVERY_FALLBACK)
+    finally:
+        tasks = [task for task, _ in active.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
 
 async def health(request):
     healthy = request.app.get('healthy', False) and request.app.get('checkpoint_healthy', True)

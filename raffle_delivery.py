@@ -129,11 +129,25 @@ class Outbox:
         return False
 
     def enqueue(self, bodies):
+        direct = []
         with closing(sqlite3.connect(self.path)) as db, db:
             for body in bodies:
                 if not self.private_promo(body):
                     put(db, body)
+                    if self.personal_enqueue and body.startswith(('🪄 <b>MagicDrop ·', '🔓 <b>MagicDrop ·')):
+                        direct.append(body)
         self.wake.set()
+        # Reserve deliveries in this same event-loop turn, before the group can echo.
+        # The public queue remains independent if private routing fails.
+        for body in direct:
+            try:
+                from telethon.extensions.html import parse
+                key = feed.magic_delivery_key(parse(body)[0])
+                if key:
+                    added = self.personal_enqueue(body, {'magicdrop'}, key)
+                    log.info('MagicDrop direct queued recipients=%s', added)
+            except Exception as exc:
+                log.warning('MagicDrop direct queue failed, using group echo: %s', type(exc).__name__)
 
     async def cs2gold(self, body, token):
         if self.personal_enqueue:

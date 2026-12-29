@@ -43,11 +43,11 @@ class StatusQueue:
             else:
                 log.warning('Scanner error: %s', text.strip())
 
-async def restore_current(database, path):
+async def restore_current(database, path, name='scanner'):
     """Only expose a copy that was current at the end of the restore."""
     from incremental import RowCheckpoint
     for _ in range(3):
-        checkpoint = RowCheckpoint(database, 'scanner')
+        checkpoint = RowCheckpoint(database, name)
         for suffix in ('-wal', '-shm'):
             Path(str(path)+suffix).unlink(missing_ok=True)
         # Wait for the executor to finish before closing its database.
@@ -57,11 +57,11 @@ async def restore_current(database, path):
         except asyncio.CancelledError:
             await asyncio.gather(restore, return_exceptions=True)
             raise
-        revision = await asyncio.to_thread(database.read_revision, 'scanner')
+        revision = await asyncio.to_thread(database.read_revision, name)
         if revision is not None and checkpoint.version == revision:
             return checkpoint
-        log.info('Scanner revision changed during restore; fetching a fresh copy')
-    raise RuntimeError('Scanner revision kept changing during restore')
+        log.info('%s revision changed during restore; fetching a fresh copy', name)
+    raise RuntimeError(f'{name} revision kept changing during restore')
 
 
 async def start(app):

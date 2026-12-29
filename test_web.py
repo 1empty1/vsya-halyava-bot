@@ -94,6 +94,35 @@ class ScannerHandoffTests(unittest.IsolatedAsyncioTestCase):
                 restored.db.close()
             self.assertEqual(len(remote.calls), 2)
 
+    async def test_bot_queue_restore_rechecks_revision_before_dispatch(self):
+        from unittest.mock import patch
+        from test_incremental import VersionedRows
+        from scanner_host import restore_current
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, STATE_ENCRYPTION_KEY=Fernet.generate_key().decode()):
+            root = Path(directory)
+            remote = VersionedRows()
+            previous = Checkpoints(remote)
+            store = Store(root/'previous.db')
+            try:
+                store.toggle(1, 'magicdrop')
+                store.enqueue(-100, 8, {'magicdrop'})
+                await previous.save(store)
+                stale = remote.read_rows('bot')
+                store.finish(store.pending()[0]['id'], 'sent')
+                await previous.save(store)
+                latest = remote.read_rows('bot')
+            finally:
+                store.db.close()
+            remote.read_revision = lambda name: remote.version if name == 'bot' else None
+            with patch.object(remote, 'read_rows', side_effect=[stale, latest]):
+                await restore_current(remote, root/'next.db', 'bot')
+            restored = Store(root/'next.db')
+            try:
+                self.assertFalse(restored.pending())
+            finally:
+                restored.db.close()
+
     async def test_cancel_during_restore_waits_for_copy_and_skips_workers(self):
         from scanner_host import restore_current
         from unittest.mock import MagicMock, patch

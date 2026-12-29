@@ -152,6 +152,15 @@ class Store:
         # HarryDropper and CS2Gold are dispatched directly with verified metadata.
         if not categories or {'harrydropper', 'cs2gold'} & set(categories):
             return 0
+        # A scanner-generated text promo already has its own durable delivery.
+        # Unmatched group messages (including photo captions) still use copyMessage.
+        key = feed.magic_delivery_key(text) if 'magicdrop' in categories else None
+        if key and self.db.execute('SELECT 1 FROM posts WHERE chat_id=? AND message_id=?',
+                                   self.generated_ids(key)).fetchone():
+            with self.db:
+                self.db.execute('INSERT OR IGNORE INTO posts VALUES(?,?)', (chat_id, message_id))
+            log.info('MagicDrop group echo matched post=%s', message_id)
+            return 0
         rules = {routing.rule_for(key, text) for key in categories if key in CATEGORIES}
         return self._queue(chat_id, message_id, rules, variants=variants)
 
@@ -166,10 +175,14 @@ class Store:
             if key not in routing.HARRY:
                 raise ValueError('Unknown HarryDropper rule')
             rules = {key}
+        return self._queue(*self.generated_ids(event_key), rules, body=body)
+
+    @staticmethod
+    def generated_ids(event_key):
         digest = hashlib.sha256(str(event_key).encode('utf-8')).hexdigest()
         chat_id = -10**15 - (int(digest[:12], 16) & ((1 << 50) - 1))
         message_id = int(digest[12:28], 16) & ((1 << 62) - 1)
-        return self._queue(chat_id, message_id, rules, body=body)
+        return chat_id, message_id
 
     def _queue(self, chat_id, message_id, rules, *, body=None, variants=None):
         if not rules:
@@ -204,8 +217,10 @@ class Store:
             """, (chat_id, message_id, body, json.dumps(variants, ensure_ascii=False) if variants else None,
                   time.time(), *params)).rowcount
 
-    def pending(self):
-        return self.db.execute("SELECT * FROM deliveries WHERE state='pending' AND due<=? ORDER BY id LIMIT 50", (time.time(),)).fetchall()
+    def pending(self, *, prioritize_magic=False):
+        order = "categories='[\"magicdrop\"]' DESC, id" if prioritize_magic else "id"
+        return self.db.execute(f"SELECT * FROM deliveries WHERE state='pending' AND due<=? ORDER BY {order} LIMIT 50",
+                               (time.time(),)).fetchall()
 
     def wanted_categories(self, row):
         uid = row['user_id']
