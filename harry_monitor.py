@@ -177,6 +177,8 @@ class HarryMonitor:
         if not hasattr(self, 'cursor'):
             self.init()
         more_links = await self.check_links()
+        if getattr(self, 'controls', None) and self.controls.paused('harrydropper'):
+            return more_links
         if time.monotonic() >= self.next_anchor:
             try:
                 self.anchor = max(self.anchor, await self.get())
@@ -230,11 +232,14 @@ class HarryMonitor:
     async def run(self):
         failures = 0
         while True:
+            if getattr(self, 'controls', None):
+                self.controls.wake['harrydropper'] = self.outbox.harry_wake
             self.outbox.harry_wake.clear()
             try:
                 catchup = await self.check_once()
                 failures = 0
-                delay = 1 if catchup else INTERVAL
+                delay = 1 if catchup else (self.controls.interval('harrydropper')
+                                          if getattr(self, 'controls', None) else INTERVAL)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

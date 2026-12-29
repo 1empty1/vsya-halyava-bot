@@ -150,10 +150,16 @@ async def startup(app):
     app['persist_event'] = asyncio.Event()
     app['checkpoint_healthy'] = True
     app['healthy'] = True
+    from panel_controls import Controls
+    from panel_events import Journal
+    app['panel_controls'] = Controls(store)
+    app['panel_journal'] = Journal(app)
     traffic.start(store)
+    traffic.economy = app['panel_controls'].settings['economy']
     app['traffic_worker'] = asyncio.create_task(traffic.monitor(app))
     from promo_ocr import OCRWorker
     app['ocr_worker'] = OCRWorker()
+    app['ocr_worker'].settings = app['panel_controls'].settings
     app['worker'] = asyncio.create_task(deliver(app))
     app['persist_worker'] = asyncio.create_task(persist_bot_state(app))
     await schedule_scanner(app)
@@ -305,12 +311,18 @@ async def cleanup(app):
 
 def make_app():
     app = web.Application(client_max_size=1024*1024)
+    from panel_api import register
+    register(app)
     app.router.add_get('/healthz', health)
     app.router.add_post('/telegram', webhook)
     async def scanner_status(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),os.environ['WEBHOOK_SECRET']):
             raise web.HTTPUnauthorized()
-        return web.json_response({**request.app.get('scanner_status', {'enabled': False}), 'traffic': traffic.report()})
+        from panel_api import panel_url
+        available = bool(panel_url() and request.app.get('scanner_store')
+                         and request.app.get('panel_controls') and request.app['panel_controls'].defaults)
+        return web.json_response({**request.app.get('scanner_status', {'enabled': False}),
+                                  'traffic': traffic.report(), 'panel_ready': available})
     app.router.add_get('/scanner-status', scanner_status)
     async def channels_audit(request):
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''), os.environ['WEBHOOK_SECRET']):

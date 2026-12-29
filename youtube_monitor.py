@@ -329,9 +329,13 @@ class Monitor:
                     self.outbox.check_harry(self.db, code, text)
                 queued = self.outbox is not None and site != 'harrydropper'
                 if queued:
-                    from raffle_delivery import put
-                    put(self.db, text, site, code)
-                    self.outbox.wake.set()
+                    if not self.outbox.group_enabled(site) and self.outbox.personal_enqueue:
+                        self.outbox.personal_enqueue(text, {site}, f'youtube:{site}:{code}')
+                        queued = False
+                    else:
+                        from raffle_delivery import put
+                        put(self.db, text, site, code)
+                        self.outbox.wake.set()
                 self.db.execute('UPDATE yt_raffles SET state=? WHERE site=? AND code=?',
                                 ('queued' if queued else 'sent', site, code))
                 scanner_stats.record(self.db, 'raffle', site)

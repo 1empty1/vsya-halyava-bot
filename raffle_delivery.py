@@ -116,11 +116,22 @@ class Outbox:
         self.wake = asyncio.Event()
         self.harry_wake = asyncio.Event()
         self.blocked = 0
+        self.journal = None
+
+    def private_promo(self, body, key=None):
+        if not self.personal_enqueue:
+            return False
+        for site in ('magicdrop', 'jabka'):
+            if ('<b>' + site + ' · ') in body.partition('\n')[0].lower() and not self.group_enabled(site):
+                self.personal_enqueue(body, {site}, key or 'promo:' + body)
+                return True
+        return False
 
     def enqueue(self, bodies):
         with closing(sqlite3.connect(self.path)) as db, db:
             for body in bodies:
-                put(db, body)
+                if not self.private_promo(body):
+                    put(db, body)
         self.wake.set()
 
     def check_harry(self, db, code, body):
@@ -158,6 +169,9 @@ class Outbox:
                         personal_count += 1
                     else:
                         accepted.append({'site': feed.raffle_site(site), 'url': url})
+                elif self.journal:
+                    self.journal.record(feed.raffle(feed.raffle_site(site), url, platform, name, origin),
+                                        '—', 'Дубль')
             # Keep enabled sites in the public outbox. Disabled sites bypass the
             # group and are queued directly for users who selected that site.
             enabled = [item for item in accepted if self.group_enabled(item['site'].lower())]
@@ -169,7 +183,7 @@ class Outbox:
                     sites = {item['site'].lower() for item in private}
                     self.personal_enqueue(
                         body,
-                        sites,
+                        ({'betboom'} if body.startswith('🎡') else sites - {'betboom'}),
                         f"raffle:{platform}:{name}:{origin or ''}:{','.join(sorted(item['url'] for item in private))}:{index}",
                     )
         if accepted:

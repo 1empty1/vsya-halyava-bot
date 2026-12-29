@@ -158,6 +158,8 @@ async def scan_with_retry(first, retry, timings):
     """Retry once on transient or malformed responses, sharing a time budget."""
     import asyncio
     import aiohttp
+    if timings.get('disable_retry'):
+        return await first()
     async with asyncio.timeout(6.3):
         try:
             async with asyncio.timeout(3.5):

@@ -57,6 +57,7 @@ def telegram_buttons(message):
 class GiveawayQueue:
     def __init__(self, path):
         self.path = path
+        self.routing = None
         self.wake = asyncio.Event()
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS dogdrop_giveaways(
@@ -79,6 +80,8 @@ class GiveawayQueue:
                     'INSERT OR IGNORE INTO dogdrop_giveaways(id,url,message,random_id) VALUES(?,?,?,?)',
                     (giveaway_id, url, message, secrets.randbits(63)),
                 ).rowcount
+                if not inserted and self.routing and self.routing.journal:
+                    self.routing.journal.record(message, '—', 'Дубль')
                 added += inserted
                 record(db, 'raffle' if inserted else 'repeat', site.lower())
         if added:
@@ -93,7 +96,14 @@ class GiveawayQueue:
         if not row:
             return False
         await save()
-        await send(row[1], row[2])
+        route = '100skins' if row[0].startswith('100skins:') else 'dogdrop'
+        if self.routing and self.routing.personal_enqueue and not self.routing.group_enabled(route):
+            self.routing.personal_enqueue(row[1], {route}, f'giveaway:{route}:{row[0]}')
+        else:
+            started = asyncio.get_running_loop().time()
+            await send(row[1], row[2])
+            if self.routing and self.routing.journal:
+                self.routing.journal.record(row[1], 'Группа', 'Отправлено', started)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE dogdrop_giveaways SET state='sent' WHERE id=?", (row[0],))
         await save()

@@ -18,6 +18,7 @@ def extract(text):
 class GiveawayQueue:
     def __init__(self, path):
         self.path = path
+        self.routing = None
         self.wake = asyncio.Event()
         with closing(sqlite3.connect(path)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS magic_giveaways(key TEXT PRIMARY KEY,url TEXT NOT NULL,message TEXT NOT NULL,random_id INTEGER NOT NULL,state TEXT NOT NULL DEFAULT \'pending\')')
@@ -30,6 +31,8 @@ class GiveawayQueue:
             for key, url in extract(text):
                 message = feed.raffle('MagicDrop', url, platform, source, origin)
                 inserted = db.execute('INSERT OR IGNORE INTO magic_giveaways(key,url,message,random_id) VALUES(?,?,?,?)', (key,url,message,secrets.randbits(63))).rowcount
+                if not inserted and self.routing and self.routing.journal:
+                    self.routing.journal.record(message, '—', 'Дубль')
                 added += inserted
                 record(db, 'raffle' if inserted else 'repeat', 'magic')
         if added:
@@ -43,7 +46,14 @@ class GiveawayQueue:
             return False
         # Persist the intent and stable Telegram random_id before attempting delivery.
         await save()
-        await send(row[1], row[2])
+        route = 'magic_raffle'
+        if self.routing and self.routing.personal_enqueue and not self.routing.group_enabled(route):
+            self.routing.personal_enqueue(row[1], {'magicdrop'}, f'giveaway:{route}:{row[0]}')
+        else:
+            started = asyncio.get_running_loop().time()
+            await send(row[1], row[2])
+            if self.routing and self.routing.journal:
+                self.routing.journal.record(row[1], 'Группа', 'Отправлено', started)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE magic_giveaways SET state='sent' WHERE key=?", (row[0],))
         await save()

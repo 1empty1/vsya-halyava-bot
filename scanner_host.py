@@ -79,12 +79,18 @@ async def start(app):
     from admin import migrate_channel_duplicates
     try:
         removed = migrate_channel_duplicates(store.db)
+        from panel_controls import initialize
+        initialize(store.db)
+        if 'panel_controls' in app:
+            app['panel_controls'].refresh(store.db)
         if removed:
             await checkpoint.save(store)
             log.info('Archived %s duplicate source rows', removed)
     except BaseException:
         store.db.close()
         raise
+    if 'panel_journal' in app:
+        app['panel_journal'].restore(store)
     app['scanner_store'] = store
     app['scanner_checkpoint'] = checkpoint
     save_requested = asyncio.Event()
@@ -121,6 +127,8 @@ async def start(app):
                 except asyncio.TimeoutError:
                     pass
                 save_requested.clear()
+                if 'panel_journal' in app:
+                    app['panel_journal'].flush(store)
                 await checkpoint.save(store)
                 status['checkpoint_at'] = int(time.time())
                 status['storage_ok'] = True
@@ -142,6 +150,8 @@ async def stop(app):
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     try:
+        if 'panel_journal' in app:
+            app['panel_journal'].flush(app['scanner_store'])
         await app['scanner_checkpoint'].save(app['scanner_store'])
     finally:
         app['scanner_store'].db.close()

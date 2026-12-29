@@ -47,7 +47,7 @@ def tracked(db):
             if (name := row[0].strip().lower().lstrip('#@'))}
 
 
-def catalog(db):
+def catalog(db, *, manual=True):
     names = tracked(db)
     groups = {key: names.intersection(values) for key, values in BRANDS.items()}
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='partner_profiles'").fetchone():
@@ -56,6 +56,15 @@ def catalog(db):
                 for key in sites.split():
                     if key in groups:
                         groups[key].add(login)
+    if manual and db.execute("SELECT 1 FROM sqlite_master WHERE name='source_control'").fetchone():
+        for login, sites in db.execute("""SELECT name,sites FROM channels JOIN source_control
+                ON channels.id=channel_id WHERE platform='TWITCH' AND sites IS NOT NULL"""):
+            login = login.strip().lower().lstrip('#@')
+            for key, members in groups.items():
+                if key in sites.split():
+                    members.add(login)
+                else:
+                    members.discard(login)
     groups[UNKNOWN] = names.difference(*groups.values())
     return {key: sorted(values) for key, values in groups.items()}
 

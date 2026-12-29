@@ -241,7 +241,8 @@ def render(admin, owner, screen, brand=None, page=0):
             'Время обработки  ' + (value('ocr_last_seconds') + ' с' if 'ocr_last_seconds' in s else '—'),
             f"Ожидание  {s.get('ocr_wait_seconds','—')} с  ·  Всего  {s.get('ocr_total_seconds','—')} с",
             'Новый пост' if s.get('ocr_live_seen') else 'Восстановление' if 'ocr_total_seconds' in s else '')
-        text += '\n\n<b>Каналы OCR</b>\n' + '\n'.join('@'+x for x in sorted(OCR_CHANNELS))
+        from panel_controls import ocr_names
+        text += '\n\n<b>Каналы OCR</b>\n' + '\n'.join('@'+escape(x) for x in sorted(ocr_names(db))[:75])
         if s.get('ocr_last_error'):
             text += '\n\nПоследняя ошибка  ' + value('ocr_last_error')
     elif screen == 'raffles':
@@ -258,11 +259,12 @@ def render(admin, owner, screen, brand=None, page=0):
         group_buttons = []
         for key, label in group_sites:
             enabled = admin.bot.store.get(f'group_delivery:{key}', '0') == '1'
-            group_buttons.append(b(('✅ ' if enabled else '🚫 ') + label, f'group:{key}'))
+            mixed = key == 'caser' and admin.bot.store.get('group_delivery:caser_wheel', str(int(enabled))) != str(int(enabled))
+            group_buttons.append(b(('◐ ' if mixed else '✅ ' if enabled else '🚫 ') + label, f'group:{key}'))
         text = ('⚙️ <b>Настройки</b>\n\n'
                 'Переключатели ниже управляют только общей группой.\n'
                 'Личные подписки пользователей сохраняются независимо.\n\n'
-                '✅ В группе   ·   🚫 Только личная рассылка')
+                '✅ В группе   ·   🚫 Только личная рассылка\n◐ Разные правила. Кнопка Caser меняет колёса и билеты вместе.')
         rows = [[b(('' if compact else '✓ ')+'Подробно','view:0'),b(('✓ ' if compact else '')+'Кратко','view:1')],
                 group_buttons,
                 [b('🔔 Мои подписки','subscriptions')]]

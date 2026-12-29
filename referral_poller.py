@@ -580,8 +580,12 @@ class ReferralPoller:
         async with self._publish_lock:
             if self.msg_queue:
                 self.msg_queue.put(f"[AUTO RAFFLE] {site_name} {source} {event['code']}\n")
-            if self.forward_group and self.group_enabled(event['site']):
+            route = 'caser_wheel' if event['site'] == 'caser' and event.get('kind') == 'wheel' else event['site']
+            if self.forward_group and self.group_enabled(route):
+                started = time.monotonic()
                 await self.tg_client.send_message(self.forward_group, text, link_preview=False)
+                if getattr(self, 'journal', None):
+                    self.journal.record(text, 'Группа', 'Отправлено', started)
             elif self.personal_enqueue:
                 private_text = (
                     f"🎁 РОЗЫГРЫШ | {site_name}\n"
@@ -775,7 +779,10 @@ class ReferralPoller:
 
     async def _run_site(self, site, interval):
         report = self.report['upgrader'] if site == 'upgrader' else self.report
+        controls = getattr(self, 'controls', None)
         while True:
+            if controls:
+                await controls.ready(site)
             started = time.monotonic()
             try:
                 count = await self.poll_once(site)
@@ -786,7 +793,11 @@ class ReferralPoller:
             except Exception as exc:
                 report.update(running=False, cycle_error=self.error_label(exc))
                 log.exception("referral poll cycle failed on %s", site)
-            await asyncio.sleep(max(1, interval - (time.monotonic() - started)))
+            elapsed = time.monotonic() - started
+            if controls:
+                await controls.sleep(site, controls.interval(site) - elapsed)
+            else:
+                await asyncio.sleep(max(1, interval - elapsed))
 
     async def _review_profiles(self):
         # Discovery is optional. It cannot register users or enqueue posts.

@@ -265,7 +265,11 @@ def init_db():
 def get_channels(platform):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute('SELECT name FROM channels WHERE platform=?', (platform,))
+    if c.execute("SELECT 1 FROM sqlite_master WHERE name='source_control'").fetchone():
+        c.execute("""SELECT name FROM channels LEFT JOIN source_control ON channels.id=channel_id
+                     WHERE platform=? AND coalesce(paused,0)=0""", (platform,))
+    else:
+        c.execute('SELECT name FROM channels WHERE platform=?', (platform,))
     res = [row[0] for row in c.fetchall()]
     conn.close()
     return res
@@ -1034,6 +1038,8 @@ class TwitchScanner(commands.Bot):
             return
         text = message.content
         channel = message.channel.name
+        if getattr(self, 'controls', None) and channel.lower() not in self.controls.active_twitch:
+            return
         author = getattr(getattr(message, 'author', None), 'name', channel)
         if getattr(self, 'referral_poller', None):
             from referral_poller import extract_targets
@@ -1208,7 +1214,7 @@ async def vk_scanner(msg_queue, tg_client, outbox):
                                                                  else resolve_case_for_code(text, code, {}, {}, []))
                                                     blocks.append(feed.promo_block(code, name, url, terms=feed.code_terms(text, code)))
                                                 tg_msg = feed.magic_post('VK', channel, post_link, blocks, site=site)
-                                                if photos:
+                                                if photos and outbox.group_enabled(site.lower()):
                                                     try:
                                                         import io
                                                         from telethon.tl.types import DocumentAttributeFilename
@@ -1270,19 +1276,34 @@ async def start_scanners(msg_queue, runtime=None):
         # Compatibility fallback for tests and non-host runtimes.
         await runtime['scanner_checkpoint'].save(runtime['scanner_store'])
 
-    group_only_categories = {'betboom', 'upgrader', 'caser'}
+    from panel_controls import group_on
+    controls = runtime.get('panel_controls') if runtime is not None else None
+    journal = runtime.get('panel_journal') if runtime is not None else None
+    twitch_bot.controls = photo_promos.controls = referral_poller.controls = controls
+    photo_promos.journal = referral_poller.journal = journal
+    if controls:
+        controls.defaults.update(upgrader=referral_poller.interval, caser=referral_poller.caser_interval,
+                                 cs2gold=30, harrydropper=30)
 
     def group_enabled(site):
         site = str(site).lower()
-        if site not in group_only_categories or runtime is None:
-            return True
-        return runtime['store'].get(f'group_delivery:{site}', '0') == '1'
+        return runtime is None or group_on(runtime['store'], site)
 
     def personal_enqueue(body, categories, event_key, *, harry_deposit=False):
         if runtime is None or not body:
             return 0
+        if len(categories) > 1:
+            # Never reveal a second, unsubscribed site in a combined private post.
+            import re
+            sections = re.split(r'\n\n(?=⚡ |🎯 )', body)
+            return sum(personal_enqueue(sections[0] + '\n\n' + part,
+                                        {'upgrader' if part.startswith('⚡') else 'caser'},
+                                        event_key + ':' + str(i))
+                       for i, part in enumerate(sections[1:]))
         added = runtime['bot'].store.enqueue_generated(
             event_key, body, categories, harry_deposit=harry_deposit)
+        if journal:
+            journal.record(body, 'Личные сообщения', f'В очереди · {added}' if added else 'Без новых отправок')
         if added:
             runtime['bot'].delivery_ready.set()
             runtime['persist_event'].set()
@@ -1298,7 +1319,10 @@ async def start_scanners(msg_queue, runtime=None):
         if forward_peer is None:
             forward_peer = await tg_client.get_input_entity(TG_FORWARD_GROUP)
         try:
+            started = time.monotonic()
             await raffle_delivery.telegram_send(tg_client, TG_FORWARD_GROUP, body, token, forward_peer)
+            if journal:
+                journal.record(body, 'Группа', 'Отправлено', started)
         except Exception:
             forward_peer = None
             raise
@@ -1306,6 +1330,10 @@ async def start_scanners(msg_queue, runtime=None):
     outbox = raffle_delivery.Outbox(DB_PATH, send_queued, save_giveaways, msg_queue.status,
                                     group_enabled=group_enabled, personal_enqueue=personal_enqueue)
     twitch_bot.outbox = outbox
+    outbox.journal = journal
+    photo_promos.route = outbox.private_promo
+    for giveaway in (magic_giveaways, dogdrop_giveaways):
+        giveaway.routing = outbox
 
     index = SourceIndex(runtime['scanner_store'].db, lambda: get_channels('TELEGRAM'),
                         telegram_channel_keys) if runtime is not None else None
@@ -1332,6 +1360,8 @@ async def start_scanners(msg_queue, runtime=None):
         event_keys = set(telegram_channel_keys(chat_id))
         event_keys.update(telegram_channel_keys(chat_username))
         event_keys.update(telegram_channel_keys(chat_title))
+        if controls and event_keys.intersection(controls.paused_telegram):
+            return
         is_target = bool(configured_keys.intersection(event_keys))
         if _chat_key(event.chat_id) == _chat_key(JABKA_CHAT_ID) or (chat_username or '').lower() == JABKA_CHAT_USERNAME:
             chat_text = telegram_message_text(event.message)
@@ -1373,6 +1403,8 @@ async def start_scanners(msg_queue, runtime=None):
             text = telegram_message_text(event.message)
             post_id = event.message.id
             origin = feed.telegram_link(chat_username, event.chat_id, post_id)
+            if journal:
+                journal.received(origin, received_at, age)
             link_src, link_labels = inline_entity_links(event.message)
             register_referral_urls(text + ' ' + link_src)
             if photo_promos.enqueue(event.message, event.chat_id, chat_username, chat_title, link_labels):
@@ -1570,9 +1602,7 @@ async def start_scanners(msg_queue, runtime=None):
                         dogdrop_giveaways.extract_skins(text) or
                         raffle_delivery.links(text) or extract_betboom_raffles(text))
                     username = getattr(entity, 'username', None)
-                    ocr_photo = bool(username and username.lower() in {
-                        'bandurka34', 'magicproverka', 'team1uke', 'plusvibeee'
-                    } and photo_promos.enqueue(message, message.chat_id, username,
+                    ocr_photo = bool(username and photo_promos.enqueue(message, message.chat_id, username,
                                                 getattr(entity, 'title', username), recovery=True))
                     if not relevant and not ocr_photo:
                         continue
@@ -1644,6 +1674,7 @@ async def start_scanners(msg_queue, runtime=None):
             timing_log.info('HarryDropper owner subscription enabled')
         harry = HarryMonitor(runtime['scanner_store'].db, runtime['session'], outbox,
                              save_giveaways, msg_queue.status)
+        harry.controls = controls
         harry.summary['owner_enabled'] = any(
             'harrydropper' in runtime['store'].preferences(uid) for uid in owners)
         harry.summary['recipient_configured'] = bool(recipient)
@@ -1656,6 +1687,7 @@ async def start_scanners(msg_queue, runtime=None):
             persist_state=save_giveaways,
             status=msg_queue.status,
         )
+        raffle_monitor.controls = controls
         tasks.append(asyncio.create_task(
             raffle_monitor.run(), name='cs2gold-raffle-monitor'))
     try:

@@ -11,6 +11,7 @@ import aiohttp
 
 class Traffic:
     def __init__(self):
+        self.economy = True
         self.day = ''
         self.last = None
         self.month_bytes = 0
@@ -42,6 +43,8 @@ class Traffic:
 
     @property
     def factor(self):
+        if not self.economy:
+            return 1
         if self.month_bytes >= 4_200_000_000 or self.day_bytes >= 160_000_000:
             return 12
         if self.month_bytes >= 3_500_000_000 or self.day_bytes >= 120_000_000:

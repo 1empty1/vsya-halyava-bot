@@ -215,8 +215,11 @@ class CS2GoldRaffleMonitor:
         return bool(sent)
 
     async def run(self):
+        controls = getattr(self, 'controls', None)
         while True:
-            delay = self.poll_interval * min(traffic.factor, 4)
+            if controls:
+                await controls.ready('cs2gold')
+            delay = (controls.interval('cs2gold') if controls else self.poll_interval) * min(traffic.factor, 4)
             try:
                 await self.check_once()
             except asyncio.CancelledError:
@@ -229,4 +232,9 @@ class CS2GoldRaffleMonitor:
                     "CS2Gold raffle check failed at #%s: %s, retry in %ss",
                     self.summary.get("checking_id"), type(exc).__name__, delay,
                 )
-            await self.sleep(delay)
+                await self.sleep(delay)
+                continue
+            if controls:
+                await controls.sleep('cs2gold', delay)
+            else:
+                await self.sleep(delay)

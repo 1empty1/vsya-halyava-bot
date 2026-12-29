@@ -72,6 +72,8 @@ class Admin:
             id INTEGER PRIMARY KEY, chat_id INTEGER, message_id INTEGER, action TEXT,
             platform TEXT, name TEXT, state TEXT DEFAULT 'pending', result TEXT DEFAULT '',
             due REAL DEFAULT 0, UNIQUE(chat_id,message_id))""")
+        if 'sites' not in {r[1] for r in self.db.execute('PRAGMA table_info(admin_jobs)')}:
+            self.db.execute('ALTER TABLE admin_jobs ADD COLUMN sites TEXT')
         self.db.commit()
 
     def jobs(self):
@@ -114,6 +116,14 @@ class Admin:
 
     async def panel(self, owner, screen, mid, brand=None, page=0):
         text, rows = dashboard.render(self, owner, screen, brand, page)
+        if screen == 'home':
+            from panel_api import panel_url
+            url = panel_url()
+            if url:
+                rows = [[{'text': '🎛 Открыть панель', 'web_app': {'url': url}, 'style': 'primary'}],
+                        [self.button('🔎 Поиск', 'find'), self.button('📬 Доставка', 'delivery')],
+                        [self.button('🩺 Диагностика', 'diag'), self.button('☰ Все команды', 'classic')],
+                        [self.button('↻ Обновить', 'home')]]
         await self.show(owner, text, rows, mid, rich=True)
 
     async def listing(self, owner, kind, page, message_id=None):
@@ -217,6 +227,8 @@ class Admin:
             key = f'group_delivery:{parts[2]}'
             enabled = self.bot.store.get(key, '0') == '1'
             self.bot.store.set(key, '0' if enabled else '1')
+            if parts[2] == 'caser':
+                self.bot.store.set('group_delivery:caser_wheel', '0' if enabled else '1')
             self.signal()
             await self.panel(owner, 'settings', mid)
             return True
@@ -241,6 +253,9 @@ class Admin:
         elif re.fullmatch(r'adm:failures:[0-9]{1,5}', data):
             answer, rows = monitor_panel.failures(self.monitor_db(), b, int(parts[2]))
             await self.show(owner, answer, rows, mid, rich=True)
+        elif action == 'classic':
+            text, rows = dashboard.render(self, owner, 'home')
+            await self.show(owner, text, rows, mid, rich=True)
         elif action in dashboard.SCREENS:
             await self.panel(owner,action,mid)
         elif action=='brand' and len(parts)==4 and parts[2] in dashboard.GROUPS and re.fullmatch(r'[0-9]{1,4}',parts[3]):
@@ -419,6 +434,8 @@ class Admin:
                         db.execute("UPDATE channels SET name=? WHERE id=?", (name, record[0]))
                 elif not exists:
                     db.execute("INSERT INTO channels(name,platform) VALUES(?,'TWITCH')", (name,))
+        if 'panel_controls' in self.app:
+            self.app['panel_controls'].refresh(db)
         await self.app['scanner_checkpoint'].save(scanner)
         return [name for _, name, _ in updates]
 
@@ -519,7 +536,10 @@ class Admin:
             if row['action'] == 'add':
                 exists = channel_exists(db, name, platform)
                 if not exists:
-                    db.execute('INSERT INTO channels(name,platform) VALUES(?,?)', (name,platform))
+                    inserted = db.execute('INSERT INTO channels(name,platform) VALUES(?,?)', (name,platform))
+                    if 'sites' in row.keys() and row['sites'] is not None:
+                        from panel_controls import save_sites
+                        save_sites(db, inserted.lastrowid, json.loads(row['sites']))
             else:
                 # Compare normalized forms to support legacy @names and URL entries.
                 ids = []
@@ -530,6 +550,8 @@ class Admin:
                     except ValueError:
                         pass
                 db.executemany('DELETE FROM channels WHERE id=?', ids)
+        if 'panel_controls' in self.app:
+            self.app['panel_controls'].refresh(db)
         s = self.app.get('scanner_status', {})
         s['telegram_total'] = db.execute("SELECT count(*) FROM channels WHERE platform='TELEGRAM'").fetchone()[0]
         # Save before reporting successful completion; transient failures retry idempotently.

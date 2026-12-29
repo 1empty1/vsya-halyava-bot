@@ -133,6 +133,7 @@ def text_link_labels(message):
 class OCRWorker:
     """Bounded cloud-only OCR worker. A stalled request must never start local OCR."""
     def __init__(self):
+        self.settings = {}
         self.process = None
         self.lock = asyncio.Lock()
 
@@ -164,9 +165,9 @@ class OCRWorker:
             await process.wait()
 
     async def request(self, path, masked_codes=(), case_names=()):
-        payload = json.dumps([str(path), masked_codes, case_names]).encode() + b'\n'
+        payload = json.dumps([str(path), masked_codes, case_names, self.settings.get('ocr_retry', True)]).encode() + b'\n'
         async with self.lock:
-            deadline = asyncio.get_running_loop().time() + 8
+            deadline = asyncio.get_running_loop().time() + self.settings.get('ocr_seconds', 8)
             for attempt in range(2):
                 try:
                     async with asyncio.timeout_at(deadline):
@@ -203,6 +204,9 @@ class OCRWorker:
 class PhotoPromos:
     def __init__(self, client, destination, seen, save_promo, status, worker=None,
                  seen_posts=None, save_post=None):
+        self.controls = None
+        self.journal = None
+        self.route = None
         self.worker = worker or OCRWorker()
         self.client,self.destination,self.seen,self.save_promo,self.status=client,destination,seen,save_promo,status
         self.seen_posts = seen_posts if seen_posts is not None else set()
@@ -215,7 +219,7 @@ class PhotoPromos:
         self.status['ocr']='ready'
 
     def enqueue(self, message, chat_id, username, title, case_labels=None, *, recovery=False):
-        if (username or '').lower() not in OCR_CHANNELS:
+        if (username or '').lower() not in (self.controls.ocr if self.controls else OCR_CHANNELS):
             return False
         photos=photos_for_message(message)
         if not photos:return False
@@ -245,7 +249,7 @@ class PhotoPromos:
 
     async def recover(self, configured):
         """Recover recent photos after restart; normal code dedup still applies."""
-        for username in sorted(OCR_CHANNELS):
+        for username in sorted(self.controls.ocr if self.controls else OCR_CHANNELS):
             try:
                 entity = await self.client.get_entity(username)
                 if not configured(entity):
@@ -304,7 +308,9 @@ class PhotoPromos:
             lines.append('Подсказка неясна. Проверь символы на оригинальной картинке.')
         text=feed.magic_post('TELEGRAM', title or username or chat_id, link, lines,
                              '📷 Распознано с картинки · Проверь 0/O и 1/I')
-        if photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
+        if self.route and self.route(text, f'ocr:{chat_id}:{post_id}:{",".join(new)}'):
+            sent = None
+        elif photos and len(html.unescape(re.sub('<[^>]+>', '', text)).encode('utf-16-le'))//2<=1024:
             sent = await self.client.send_file(self.destination,photos[0] if len(photos)==1 else photos,caption=text,parse_mode='html')
         elif photos:
             await self.client.send_file(self.destination,photos[0] if len(photos)==1 else photos,caption='📷 '+link)
@@ -382,6 +388,9 @@ class PhotoPromos:
                     except Exception:
                         if attempt==2:raise
                         await asyncio.sleep(5)
+                if self.journal:
+                    self.journal.photo(username, chat_id, key[1], len(codes), queued_at,
+                                       start, send_started, published_id, priority == 2)
                 self.save_post(key)
                 self.seen_posts.add(key)
                 finished = time.monotonic()
@@ -400,6 +409,9 @@ class PhotoPromos:
             except Exception as exc:
                 self.accepted.pop(key,None)
                 self.status['ocr_last_error']=type(exc).__name__
+                if self.journal:
+                    self.journal.photo(username, chat_id, key[1], 0, queued_at, start, None, None,
+                                       priority == 2, type(exc).__name__)
                 detail = str(exc).replace('\\n', ' ')[:120]
                 self.status['ocr_last_error_detail']=detail
                 log.warning('Photo OCR failed chat=%s post=%s reason=%s detail=%s',
@@ -438,8 +450,8 @@ def refine_ones(crop, code):
     return ''.join('I' if index in agreed else char for index, char in enumerate(code))
 
 
-def process_image(path, masked_codes, case_names):
-    timings = {}
+def process_image(path, masked_codes, case_names, retry=True):
+    timings = {} if retry else {'disable_retry': True}
     if not os.getenv('GROQ_API_KEY'):
         raise RuntimeError('Cloud OCR is not configured')
     from cloud_ocr import recognize, recognize_masked
