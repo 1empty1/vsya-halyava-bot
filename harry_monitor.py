@@ -51,6 +51,14 @@ def requires_deposit(row):
         return False
 
 
+def delivery_rule(row):
+    if requires_deposit(row):
+        return 'harry_deposit'
+    if row.get('condition') in ('registration', 'free'):
+        return 'harry_free'
+    return 'harry_unknown'
+
+
 def condition_text(row):
     if requires_deposit(row):
         return '💳 Мин. пополнение · ' + escape(str(row['depositThreshold'])) + ' ₽'
@@ -95,8 +103,7 @@ class HarryMonitor:
         self.rotation = 0
         self.dirty = False
         self.summary = status['harrydropper'] = dict(
-            route='private', deposit='subscribers', non_deposit='owner_only',
-            queued=0, errors=0, subscriber_posts=0, owner_posts=0)
+            route='configured', queued=0, errors=0, harry_deposit=0, harry_free=0, harry_unknown=0)
 
     def init(self):
         with self.db:
@@ -134,11 +141,11 @@ class HarryMonitor:
                 raise SiteError('Wrong giveaway')
             return row
 
-    def routed(self, code, deposit):
+    def routed(self, code, rule):
         self.dirty = True
         self.summary['queued'] += 1
-        self.summary['subscriber_posts' if deposit else 'owner_posts'] += 1
-        log.info('HarryDropper #%s private audience=%s', code, 'subscribers' if deposit else 'owner')
+        self.summary[rule] += 1
+        log.info('HarryDropper #%s rule=%s', code, rule)
 
     async def check_links(self):
         """Validate chat and YouTube links without blocking their readers."""
@@ -163,10 +170,10 @@ class HarryMonitor:
                 continue
             with self.db:
                 if row is None or row['status'] == 'active':
-                    deposit = requires_deposit(row or {})
+                    rule = delivery_rule(row or {})
                     text = body + '\n\n' + condition_text(row or {})
-                    self.outbox.harry_private(code, text, deposit=deposit)
-                    self.routed(code, deposit)
+                    self.outbox.route_harry(self.db, code, text, rule=rule)
+                    self.routed(code, rule)
                 self.db.execute('DELETE FROM harry_checks WHERE code=?', (code,))
             self.dirty = True
         pending = self.db.execute('SELECT count(*) FROM harry_checks').fetchone()[0]
@@ -210,9 +217,9 @@ class HarryMonitor:
                     "SELECT 1 FROM yt_raffles WHERE site='harrydropper' AND code=?",
                     (str(code),)).fetchone():
                 name = (row.get('organizer') or {}).get('name') or 'HarryDropper'
-                deposit = requires_deposit(row)
-                if self.outbox.harry_site(self.db, code, str(name)[:160], message(row), deposit=deposit):
-                    self.routed(code, deposit)
+                rule = delivery_rule(row)
+                if self.outbox.harry_site(self.db, code, str(name)[:160], message(row), rule=rule):
+                    self.routed(code, rule)
             # Advance only after a successful lookup and handoff. A 404 alone
             # cannot advance the cursor past the known sequence.
             if code > self.cursor and (row or code <= self.anchor):

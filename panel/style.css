@@ -827,9 +827,11 @@ header {
   background: white;
   transition: transform 0.15s;
 }
+.audience[aria-checked='true'] .switch,
 .switch[aria-checked='true'] {
   background: var(--accent);
 }
+.audience[aria-checked='true'] .switch:after,
 .switch[aria-checked='true']:after {
   transform: translateX(16px);
   background: #192208;
@@ -1539,5 +1541,56 @@ a.url svg {
   * {
     animation: none !important;
     transition: none !important;
+  }
+}
+
+.audience {
+  width: 100%;
+  text-align: left;
+}
+.audience small {
+  display: block;
+  margin-top: 4px;
+}
+#routeSummary {
+  display: block;
+  padding: 14px 0;
+  color: var(--accent);
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+#routeSave:disabled {
+  background: var(--dim);
+  color: var(--muted);
+  cursor: default;
+}
+.destinations {
+  font-size: 13px;
+  color: var(--ok);
+  text-align: right;
+  text-wrap: balance;
+  max-width: 42%;
+}
+.destinations.muted {
+  color: var(--muted);
+}
+@media (max-width: 620px) {
+  .listing.route {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 5px 12px;
+  }
+  .route .ico,
+  .route .go {
+    grid-row: 1 / 3;
+  }
+  .route .go {
+    grid-column: 3;
+  }
+  .destinations {
+    grid-column: 2;
+    max-width: none;
+    text-align: left;
+    font-size: 12px;
   }
 }

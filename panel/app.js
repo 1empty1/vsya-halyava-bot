@@ -520,55 +520,118 @@ const rules = [
   ['Caser', 'Колёса автора', 'caser_wheel'],
   ['Caser', 'Билеты и ссылки', 'caser'],
   ['Upgrader', 'Розыгрыши', 'upgrader'],
-  ['HarryDropper', 'С депозитом', 'deposit'],
-  ['HarryDropper', 'Без депозита и регистрация', 'owner'],
-  ['HarryDropper', 'Неясные условия', 'owner'],
-  ['CS2Gold', 'Розыгрыши', 'group'],
+  ['HarryDropper', 'С депозитом', 'harry_deposit'],
+  ['HarryDropper', 'Без депозита и регистрация', 'harry_free'],
+  ['HarryDropper', 'Неясные условия', 'harry_unknown'],
+  ['CS2Gold', 'Розыгрыши', 'cs2gold'],
   ['DogDrop', 'Розыгрыши', 'dogdrop'],
   ['BetBoom', 'Колёса', 'betboom'],
   ['100Skins', 'Розыгрыши', '100skins'],
   ['Jabka', 'Промокоды', 'jabka'],
+  ['DAST', 'Промокоды', 'dast.skin'],
 ]
-const dest = (key) =>
-  key === 'owner'
-    ? 'Только владелец'
-    : key === 'group'
-      ? 'Группа'
-      : D.groups[key]
-        ? 'Личка + группа'
-        : 'Подписчики'
+const recipients = { owner: 'Владелец', group: 'Группа', subscribers: 'Подписчики' }
+const dest = (flags) =>
+  Object.keys(recipients)
+    .filter((k) => flags[k])
+    .map((k) => recipients[k])
+    .join(' + ') || 'Выключено'
 const ruleRow = ([site, title, key], k) =>
-  listing(
+  button(
     'rule:' + k,
-    logo(site),
-    site,
-    title,
-    key in D.groups ? badge(dest(key), D.groups[key] ? '' : 'vio') : locked(dest(key)),
+    logo(site) +
+      '<div class="grow"><b>' +
+      site +
+      '</b><small>' +
+      title +
+      '</small></div>' +
+      '<span class="destinations' +
+      (Object.values(D.routes[key]).some(Boolean) ? '' : ' muted') +
+      '">' +
+      dest(D.routes[key]) +
+      '</span><span class="go">' +
+      i('ChevronRight') +
+      '</span>',
+    'listing route',
   )
-function rule(k) {
+let routeDraft, routeKey
+function routeCategory(key) {
+  return key.startsWith('harry_')
+    ? 'harrydropper'
+    : { magic_raffle: 'magicdrop', caser_wheel: 'caser' }[key] || key
+}
+function routeCount(key, flags) {
+  return D.users.filter(
+    (u) =>
+      u.id > 0 &&
+      u.active &&
+      !u.banned &&
+      ((flags.owner && u.id === D.recipient) || (flags.subscribers && u.prefs.includes(routeCategory(key)))),
+  ).length
+}
+function updateRoute() {
+  const changed = Object.keys(recipients).some((k) => D.routes[routeKey][k] !== routeDraft[k])
+  const count = routeCount(routeKey, routeDraft)
+  const legacy =
+    !changed && routeDraft.owner && D.legacy_owner.includes(routeKey) && !D.sites.harrydropper.owner_enabled
+  const off = !Object.values(routeDraft).some(Boolean)
+  $('#routeSummary').textContent = off
+    ? 'Рассылка выключена'
+    : 'Получателей в боте · ' + (legacy ? 0 : count) + (routeDraft.group ? '   +   группа' : '')
+  $('#routeSave').disabled = !changed
+}
+function rule(k, restore) {
   const [site, title, key] = rules[k]
+  if (!restore || key !== routeKey) routeDraft = { ...D.routes[key] }
+  routeKey = key
+  const owner = D.users.find((u) => u.id === D.recipient)
+  const ownerLabel =
+    owner?.active && !owner.banned
+      ? owner.login
+        ? '@' + esc(owner.login)
+        : 'ID ' + owner.id
+      : 'Владелец не активен в боте'
+  const hints = {
+    owner: ownerLabel,
+    group: 'Публикация в общем чате',
+    subscribers:
+      'Активная подписка на ' +
+      esc(D.categories[routeCategory(key)]) +
+      ' · ' +
+      routeCount(key, { subscribers: true }),
+  }
   popup(
     'Правило рассылки',
     heading(site, title, site) +
-      line('Получатели', dest(key)) +
-      (key in D.groups
-        ? setting('Общая группа', 'Для новых публикаций', toggle('group:' + k, D.groups[key], 'Общая группа'))
-        : line('Общая группа', locked(key === 'group' ? 'Да' : 'Нет'))) +
+      Object.entries(recipients)
+        .map(
+          ([id, label]) =>
+            '<button type="button" class="setting audience" role="switch" aria-checked="' +
+            routeDraft[id] +
+            '" data-a="audience:' +
+            id +
+            '"><span class="grow"><b>' +
+            label +
+            '</b><small>' +
+            hints[id] +
+            '</small></span><span class="switch" aria-hidden="true"></span></button>',
+        )
+        .join('') +
+      '<output id="routeSummary"></output>' +
       banner(
-        key === 'group'
-          ? 'CS2Gold публикуется в группе.'
-          : key === 'owner'
-            ? 'Только настроенный получатель с подпиской HarryDropper. ' +
-              (D.sites.harrydropper.owner_enabled ? '' : 'Проверь подписку владельца.')
-            : key === 'deposit'
-              ? 'Нужны положительная сумма депозита и активная подписка HarryDropper.'
-              : 'Личные подписки сохраняются. Применяются /stop и блокировки.',
-        'ShieldCheck',
+        'Подписанный владелец входит в число подписчиков. В бот придёт одна копия. Действуют /stop и блокировки.',
       ) +
       (key === 'magicdrop'
         ? banner('При выключенной группе коды с фото приходят текстом со ссылкой на оригинал.')
-        : ''),
+        : '') +
+      (key === 'harry_unknown' ? banner('Сюда попадают и розыгрыши, условия которых сайт не вернул.') : '') +
+      '<div class="btns"><button type="button" class="primary" id="routeSave" data-a="saveRoute:' +
+      k +
+      '">Сохранить</button>' +
+      button('close', 'Отмена') +
+      '</div>',
   )
+  updateRoute()
 }
 function delivery() {
   const count = (D.totals.pending || 0) + (D.totals.failed || 0)
@@ -582,7 +645,7 @@ function delivery() {
     ),
   )
   return (
-    sub('Правила публикации в группе и состояние личных отправок.') +
+    sub('Выбери, кому отправлять каждый тип публикаций.') +
     '<div class="sortbar">' +
     tabs(['Правила', 'Очередь · ' + count], 'sendtab', state.sendtab) +
     '</div>' +
@@ -920,6 +983,11 @@ function handle(a, restore = false) {
     case 'casefilter':
       state.casefilter = k
       return site('caser')
+    case 'audience': {
+      routeDraft[arg] = !routeDraft[arg]
+      panel.querySelector('[data-a="audience:' + arg + '"]').setAttribute('aria-checked', routeDraft[arg])
+      return updateRoute()
+    }
     case 'savech':
       return sync({ action: 'partners', id: c.id, value: selectedPartners(), ...source })
     case 'check':
@@ -1073,17 +1141,22 @@ function handle(a, restore = false) {
           '<button class="primary">Добавить профиль</button></form>',
       )
     case 'rule':
-      return rule(k)
-    case 'group':
+      return rule(k, restore)
+    case 'saveRoute':
       return confirm(
         'Изменить рассылку?',
         heading(r[0], r[1], r[0]) +
-          line('Сейчас', dest(r[2])) +
-          line('После', D.groups[r[2]] ? 'Подписчики' : 'Личка + группа') +
-          line('Личные подписки', 'Без изменений'),
-        'group',
+          line('Сейчас', dest(D.routes[r[2]])) +
+          line('После', dest(routeDraft)) +
+          banner('Правило действует для новых публикаций. Старые сообщения повторно не отправятся.') +
+          (routeDraft.owner ? banner('Владелец будет получать сообщения даже без подписки на сайт.') : '') +
+          (routeDraft.group && !D.routes[r[2]].group
+            ? banner('Эти публикации увидит вся группа.', 'TriangleAlert')
+            : ''),
+        'route',
         r[2],
-        !D.groups[r[2]],
+        { ...routeDraft },
+        { previous: D.routes[r[2]] },
       )
     case 'retry': {
       const q = D.queue[k]

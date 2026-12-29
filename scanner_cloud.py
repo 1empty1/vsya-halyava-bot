@@ -1289,7 +1289,7 @@ async def start_scanners(msg_queue, runtime=None):
         site = str(site).lower()
         return runtime is None or group_on(runtime['store'], site)
 
-    def personal_enqueue(body, categories, event_key, *, harry_deposit=False):
+    def personal_enqueue(body, categories, event_key, *, harry_rule=None):
         if runtime is None or not body:
             return 0
         if len(categories) > 1:
@@ -1301,7 +1301,7 @@ async def start_scanners(msg_queue, runtime=None):
                                         event_key + ':' + str(i))
                        for i, part in enumerate(sections[1:]))
         added = runtime['bot'].store.enqueue_generated(
-            event_key, body, categories, harry_deposit=harry_deposit)
+            event_key, body, categories, harry_rule=harry_rule)
         if journal:
             journal.record(body, 'Личные сообщения', f'В очереди · {added}' if added else 'Без новых отправок')
         if added:
@@ -1678,12 +1678,12 @@ async def start_scanners(msg_queue, runtime=None):
         harry.summary['owner_enabled'] = any(
             'harrydropper' in runtime['store'].preferences(uid) for uid in owners)
         harry.summary['recipient_configured'] = bool(recipient)
-        tasks.append(asyncio.create_task(harry.run(), name='harrydropper-private'))
+        tasks.append(asyncio.create_task(harry.run(), name='harrydropper'))
 
         raffle_monitor = CS2GoldRaffleMonitor(
             DB_PATH,
             lambda raffle_id: fetch_cs2gold_raffle(runtime['session'], raffle_id),
-            send_queued,
+            outbox.cs2gold,
             persist_state=save_giveaways,
             status=msg_queue.status,
         )

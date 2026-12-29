@@ -160,6 +160,22 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(group_on(self.store, 'caser_wheel'))
         self.assertTrue(group_on(self.store, 'caser'))
 
+    async def test_route_api_and_stale_edits(self):
+        self.store.harry_free_id = 101
+        data = await (await self.client.get('/panel/api', headers=self.auth)).json()
+        self.assertEqual(data['routes']['harry_free'], dict(owner=True, group=False, subscribers=False))
+        change = dict(action='route', id='harry_free', previous=data['routes']['harry_free'],
+                      value=dict(owner=True, group=True, subscribers=True), ticket=data['ticket'])
+        response = await self.client.post('/panel/api', headers=self.auth, json=change)
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual(result['routes']['harry_free'], change['value'])
+        self.assertEqual(result['routes']['harry_unknown'], change['previous'])
+        self.assertEqual(result['routes']['cs2gold'], dict(owner=False, group=True, subscribers=False))
+        self.assertIn('HarryDropper', result['audit'][0]['text'])
+        change.update(ticket=result['ticket'], value=dict(owner=False, group=False, subscribers=False))
+        self.assertEqual((await self.client.post('/panel/api', headers=self.auth, json=change)).status, 400)
+
     def test_restricted_and_failed_only(self):
         for change in [('group','harrydropper',True), ('group','cs2gold',False),
                        ('ban',101,True), ('option','ocr_seconds',True), ('interval','caser',1)]:

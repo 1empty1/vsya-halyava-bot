@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import time
 
+from delivery_rules import HARRY
 import feed
 import harrydropper
 import scanner_stats
@@ -110,7 +111,7 @@ class Outbox:
     def __init__(self, path, send, persist=None, status=None, group_enabled=None, personal_enqueue=None):
         self.path, self.send, self.persist = path, send, persist
         self.status = status if status is not None else {}
-        self.group_enabled = group_enabled or (lambda site: True)
+        self.group_enabled = group_enabled or (lambda site: site not in HARRY)
         self.personal_enqueue = personal_enqueue
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
@@ -121,7 +122,7 @@ class Outbox:
     def private_promo(self, body, key=None):
         if not self.personal_enqueue:
             return False
-        for site in ('magicdrop', 'jabka'):
+        for site in ('magicdrop', 'jabka', 'dast.skin'):
             if ('<b>' + site + ' · ') in body.partition('\n')[0].lower() and not self.group_enabled(site):
                 self.personal_enqueue(body, {site}, key or 'promo:' + body)
                 return True
@@ -134,24 +135,34 @@ class Outbox:
                     put(db, body)
         self.wake.set()
 
+    async def cs2gold(self, body, token):
+        if self.personal_enqueue:
+            self.personal_enqueue(body, {'cs2gold'}, 'cs2gold:' + str(-token))
+        if self.group_enabled('cs2gold'):
+            await self.send(body, token)
+
     def check_harry(self, db, code, body):
         # Reserve the lookup in the same transaction as the cross-source ID.
         db.execute("INSERT OR IGNORE INTO harry_checks(code,body) VALUES(?,?)", (str(code), body))
         self.harry_wake.set()
 
-    def harry_private(self, code, body, *, deposit):
+    def route_harry(self, db, code, body, *, rule):
         # A stable key in the bot DB also protects against a scanner checkpoint replay.
         if self.personal_enqueue is None:
             raise RuntimeError('Personal delivery is unavailable')
-        return self.personal_enqueue(body, {'harrydropper'}, 'harrydropper:' + str(code),
-                                     harry_deposit=deposit)
+        if rule not in HARRY:
+            raise ValueError('Invalid HarryDropper rule')
+        self.personal_enqueue(body, {'harrydropper'}, 'harrydropper:' + str(code), harry_rule=rule)
+        if self.group_enabled(rule):
+            put(db, body, rule, str(code))
+            self.wake.set()
 
-    def harry_site(self, db, code, name, body, *, deposit):
+    def harry_site(self, db, code, name, body, *, rule):
         url = 'https://harrydropper.io/giveaway/' + str(code)
         with db:
             if not reserve(db, name, 'harrydropper', 'id:' + str(code), url):
                 return False
-            self.harry_private(code, body, deposit=deposit)
+            self.route_harry(db, code, body, rule=rule)
         return True
 
     def raffles(self, text, platform, name, wheels, origin=None):
@@ -211,7 +222,10 @@ class Outbox:
                     try:
                         sending = time.monotonic()
                         # Old deployments may have left a public HarryDropper post pending.
-                        if site == 'harrydropper' or body.startswith('🎁 <b>HarryDropper ·'):
+                        if site in HARRY:
+                            if self.group_enabled(site):
+                                await asyncio.wait_for(self.send(body, token), timeout=45)
+                        elif site == 'harrydropper' or body.startswith('🎁 <b>HarryDropper ·'):
                             old_code = code or next(harrydropper.giveaways(body))[1]
                             with db:
                                 self.check_harry(db, old_code, body)
@@ -229,7 +243,8 @@ class Outbox:
                     else:
                         with db:
                             if site:
-                                db.execute("UPDATE yt_raffles SET state='sent' WHERE site=? AND code=?", (site, code))
+                                db.execute("UPDATE yt_raffles SET state='sent' WHERE site=? AND code=?",
+                                           ('harrydropper' if site in HARRY else site, code))
                             db.execute('DELETE FROM group_outbox WHERE token=?', (token,))
                         log.info('Group delivery confirmed after %d retries save=%.3fs wait=%.3fs send=%.3fs',
                                  attempts, saved-staged, sending-saved, time.monotonic()-sending)

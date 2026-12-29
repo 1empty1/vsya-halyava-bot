@@ -3,6 +3,7 @@ import asyncio
 import json
 import time
 
+from delivery_rules import GROUPS, group_on
 from partner_catalog import BRANDS
 from promo_ocr import OCR_CHANNELS
 
@@ -11,18 +12,6 @@ INTERVALS = {'upgrader': (45, 90, 180, 300, 600, 900, 1800),
              'cs2gold': (30, 60, 120, 300), 'harrydropper': (30, 60, 120, 300)}
 OPTIONS = {'ocr_seconds': (8, 6, 4), 'ocr_retry': (True, False),
            'economy': (True, False), 'alerts': (False, True), 'threshold': (5, 3, 8, 10)}
-GROUPS = {'caser', 'caser_wheel', 'upgrader', 'betboom', 'magicdrop', 'magic_raffle',
-          'dogdrop', '100skins', 'jabka'}
-
-
-def group_on(store, key):
-    if key == 'harrydropper':
-        return False
-    if key == 'caser_wheel':
-        default = store.get('group_delivery:caser')
-    else:
-        default = '0' if key in ('upgrader', 'betboom', 'caser') else '1'
-    return store.get('group_delivery:' + key, default) == '1'
 
 
 def initialize(db):

@@ -1,6 +1,7 @@
 """Opt-in delivery of verified scanner posts from the existing Telegram feed."""
 import asyncio
 import feed
+import delivery_rules as routing
 import hashlib
 import json
 import logging
@@ -13,7 +14,7 @@ from pathlib import Path
 import aiohttp
 
 CATEGORIES = {'betboom': 'BetBoom', 'upgrader': 'Upgrader', 'caser': 'Caser',
-              'harrydropper': 'HarryDropper',
+              'harrydropper': 'HarryDropper', 'cs2gold': 'CS2Gold', 'dast.skin': 'DAST.SKIN',
               'magicdrop': 'Magic Drop', 'dogdrop': 'DogDrop', '100skins': '100Skins', 'jabka': 'Жабка'}
 log = logging.getLogger('halyava')
 HD_DEPOSIT = 'harrydropper:verified_deposit'
@@ -23,7 +24,7 @@ FEED_HEADER = re.compile(r'^(?:🪄 (MagicDrop) · Промокоды|🎡 (BetB
 
 
 PAIR = '🎁 Розыгрыши\n'
-PROMO_HEADER = re.compile(r'^(?:🐸|🔓|🪄) (Jabka|MagicDrop) · (?:Промокоды|Код расшифрован)\n')
+PROMO_HEADER = re.compile(r'^(?:🐸|🔓|🪄|🎮) (Jabka|MagicDrop|DAST\.SKIN) · (?:Промокоды|Код расшифрован)\n')
 
 
 def is_scanner_post(text):
@@ -37,6 +38,10 @@ def is_scanner_post(text):
 def classify(text):
     if text.startswith(PAIR):
         return {'upgrader', 'caser'}
+    if text.startswith('🎁 РОЗЫГРЫШ | Caser\n'):
+        return {'caser'}
+    if text.startswith('🎁 РОЗЫГРЫШ | Upgrader\n'):
+        return {'upgrader'}
     promo = PROMO_HEADER.match(text)
     if promo:
         return {promo[1].lower()}
@@ -143,72 +148,89 @@ class Store:
             self.db.execute('DELETE FROM preferences WHERE user_id=?', (user_id,))
             self.db.execute("UPDATE deliveries SET state='cancelled' WHERE user_id=? AND state='pending'", (user_id,))
 
-    def enqueue(self, chat_id, message_id, categories, variants=None):
-        # Copied group posts have no verified HarryDropper condition.
-        if not categories or 'harrydropper' in categories:
-            return
-        with self.db:
-            new = self.db.execute('INSERT OR IGNORE INTO posts VALUES(?,?)', (chat_id, message_id)).rowcount
-            if not new:
-                return
-            keys = sorted(categories)
-            placeholders = ','.join('?' for _ in keys)
-            return self.db.execute(f"""
-                INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories,variants,queued_at)
-                SELECT id,?,?,?,?,? FROM users
-                WHERE active=1 AND banned=0 AND EXISTS (
-                    SELECT 1 FROM preferences WHERE user_id=users.id AND category IN ({placeholders})
-                ) ORDER BY id
-            """, (chat_id, message_id, json.dumps(keys), json.dumps(variants,ensure_ascii=False) if variants else None,
-                  time.time(), *keys)).rowcount
+    def enqueue(self, chat_id, message_id, categories, variants=None, *, text=''):
+        # HarryDropper and CS2Gold are dispatched directly with verified metadata.
+        if not categories or {'harrydropper', 'cs2gold'} & set(categories):
+            return 0
+        rules = {routing.rule_for(key, text) for key in categories if key in CATEGORIES}
+        return self._queue(chat_id, message_id, rules, variants=variants)
 
-    def enqueue_generated(self, event_key, body, categories, *, harry_deposit=False):
-        """Queue a generated post without requiring a copyable group message."""
+    def enqueue_generated(self, event_key, body, categories, *, harry_deposit=False, harry_rule=None):
         if not body or not categories:
             return 0
-        keys = sorted(set(categories) & set(CATEGORIES))
-        if not keys:
-            return 0
-        recipient = None
-        tags = keys
-        if 'harrydropper' in keys:
-            if keys != ['harrydropper']:
+        rules = {routing.rule_for(key, body) for key in categories if key in CATEGORIES}
+        if 'harrydropper' in rules:
+            if rules != {'harrydropper'}:
                 raise ValueError('HarryDropper must be delivered separately')
-            if harry_deposit is True:
-                # Internal tag only. It is never a selectable subscription.
-                tags = keys + [HD_DEPOSIT]
-            else:
-                recipient = self.harry_free_id
-                if not recipient:
-                    raise RuntimeError('Missing HarryDropper private recipient')
+            key = harry_rule or ('harry_deposit' if harry_deposit is True else 'harry_unknown')
+            if key not in routing.HARRY:
+                raise ValueError('Unknown HarryDropper rule')
+            rules = {key}
         digest = hashlib.sha256(str(event_key).encode('utf-8')).hexdigest()
         chat_id = -10**15 - (int(digest[:12], 16) & ((1 << 50) - 1))
         message_id = int(digest[12:28], 16) & ((1 << 62) - 1)
+        return self._queue(chat_id, message_id, rules, body=body)
+
+    def _queue(self, chat_id, message_id, rules, *, body=None, variants=None):
+        if not rules:
+            return 0
         with self.db:
             new = self.db.execute('INSERT OR IGNORE INTO posts VALUES(?,?)', (chat_id, message_id)).rowcount
             if not new:
                 return 0
-            placeholders = ','.join('?' for _ in keys)
+            queries, params = [], []
+            for key in sorted(rules):
+                flags = routing.audience(self, key)
+                if flags['owner'] and not self.harry_free_id:
+                    raise RuntimeError('Missing HarryDropper private recipient')
+                if not flags['owner'] and not flags['subscribers']:
+                    continue
+                queries.append("""
+                    SELECT u.id, ? AS rule FROM users u
+                    LEFT JOIN preferences p ON p.user_id=u.id AND p.category=?
+                    WHERE u.id>0 AND u.active=1 AND u.banned=0
+                    AND ((? AND p.user_id IS NOT NULL) OR (u.id=? AND (? OR p.user_id IS NOT NULL)))
+                """)
+                params.extend((key, routing.category(key), flags['subscribers'],
+                               self.harry_free_id if flags['owner'] else None,
+                               not routing.legacy_owner(self, key)))
+            if not queries:
+                return 0
+            # Save only matching rules per user so later edits cannot expand a combined post.
             return self.db.execute(f"""
-                INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories,body,queued_at)
-                SELECT id,?,?,?,?,? FROM users
-                WHERE active=1 AND banned=0 AND (?=0 OR id>0) AND (? IS NULL OR id=?) AND EXISTS (
-                    SELECT 1 FROM preferences WHERE user_id=users.id AND category IN ({placeholders})
-                ) ORDER BY id
-            """, (chat_id, message_id, json.dumps(tags), body, time.time(),
-                  'harrydropper' in keys, recipient, recipient, *keys)).rowcount
+                INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories,body,variants,queued_at)
+                SELECT id,?,?,json_group_array(rule),?,?,? FROM ({" UNION ALL ".join(queries)})
+                GROUP BY id ORDER BY id
+            """, (chat_id, message_id, body, json.dumps(variants, ensure_ascii=False) if variants else None,
+                  time.time(), *params)).rowcount
 
     def pending(self):
         return self.db.execute("SELECT * FROM deliveries WHERE state='pending' AND due<=? ORDER BY id LIMIT 50", (time.time(),)).fetchall()
 
+    def wanted_categories(self, row):
+        uid = row['user_id']
+        if not self.db.execute('SELECT 1 FROM users WHERE id=? AND id>0 AND active=1 AND banned=0',
+                               (uid,)).fetchone():
+            return set()
+        keys = set(json.loads(row['categories']))
+        prefs = self.preferences(uid)
+        if 'harrydropper' in keys:
+            # Legacy unverified rows must never fan out, even after editing the new rules.
+            if HD_DEPOSIT not in keys and (uid != self.harry_free_id or 'harrydropper' not in prefs):
+                return set()
+            keys = {'harry_deposit' if HD_DEPOSIT in keys else 'harry_unknown'}
+        allowed = set()
+        for key in keys & routing.RULES:
+            flags = routing.audience(self, key)
+            cat = routing.category(key)
+            if (flags['subscribers'] and cat in prefs or
+                    flags['owner'] and uid == self.harry_free_id and
+                    (cat in prefs or not routing.legacy_owner(self, key))):
+                allowed.add(cat)
+        return allowed
+
     def still_wanted(self, row):
-        categories = set(json.loads(row['categories']))
-        if 'harrydropper' in categories:
-            # Also protects pending rows restored from before the routing change.
-            if HD_DEPOSIT not in categories and row['user_id'] != self.harry_free_id:
-                return False
-            categories = {'harrydropper'}
-        return not self.is_banned(row['user_id']) and bool(self.preferences(row['user_id']) & categories)
+        return bool(self.wanted_categories(row))
 
     def finish(self, row_id, state):
         with self.db:
@@ -343,7 +365,7 @@ class Bot:
             except (KeyError, TypeError, ValueError):
                 log.warning('Incomplete raffle links in group message %s', message['message_id'])
                 return
-        if self.store.enqueue(chat['id'], message['message_id'], classify(text), variants):
+        if self.store.enqueue(chat['id'], message['message_id'], classify(text), variants, text=text):
             self.delivery_ready.set()
 
     async def wait_for_delivery(self, timeout):
@@ -364,7 +386,7 @@ class Bot:
                                   parse_mode='HTML', link_preview_options={'is_disabled': True})
         if row['variants']:
             variants = json.loads(row['variants'])
-            chosen = self.store.preferences(row['user_id']) & variants.keys()
+            chosen = self.store.wanted_categories(row) & variants.keys()
             if not chosen:
                 return
             if len(chosen) == 1:

@@ -189,6 +189,27 @@ class HarryTests(unittest.IsolatedAsyncioTestCase):
             self.store.enqueue_generated('hd:unconfigured', 'x', {'harrydropper'})
         self.assertFalse(any(self.store.still_wanted(r) for r in self.store.pending()))
 
+    async def test_independent_routes_after_condition_check(self):
+        from delivery_rules import audience, group_on, save
+        self.queue.group_enabled = lambda key: group_on(self.store, key)
+        self.store.toggle(4, 'harrydropper')
+        save(self.store, 'harry_free', dict(owner=False, group=True, subscribers=True),
+             audience(self.store, 'harry_free'))
+        for i, condition in enumerate(('registration', 'free', 'unknown', 'deposit'), 1):
+            code = BASELINE + i
+            self.rows[code] = dict(sample(code), condition=condition, depositThreshold='0')
+            if i == 1:
+                self.queue.raffles(f'https://harrydropper.io/giveaway/{code}', 'KICK', 'test', [])
+        self.anchor = BASELINE + 4
+        await self.monitor.check_once()
+        await self.queue.flush()
+        self.assertEqual(self.send.await_count, 2)
+        self.assertTrue(all('Без депозита' in c.args[0] for c in self.send.await_args_list))
+        self.assertEqual([r['user_id'] for r in self.store.pending()].count(4), 2)
+        save(self.store, 'harry_free', dict(owner=False, group=False, subscribers=False),
+             audience(self.store, 'harry_free'))
+        self.assertEqual(sum(self.store.still_wanted(r) for r in self.store.pending()), 2)
+
     def test_owner_opt_out(self):
         self.store.toggle(1, 'harrydropper')
         self.store.toggle(4, 'harrydropper')
