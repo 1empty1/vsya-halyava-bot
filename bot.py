@@ -16,6 +16,7 @@ CATEGORIES = {'betboom': 'BetBoom', 'upgrader': 'Upgrader', 'caser': 'Caser',
               'harrydropper': 'HarryDropper',
               'magicdrop': 'Magic Drop', 'dogdrop': 'DogDrop', '100skins': '100Skins', 'jabka': 'Жабка'}
 log = logging.getLogger('halyava')
+HD_DEPOSIT = 'harrydropper:verified_deposit'
 
 
 FEED_HEADER = re.compile(r'^(?:🪄 (MagicDrop) · Промокоды|🎡 (BetBoom) · Колесо фрибетов|🎁 (MagicDrop|DogDrop|HarryDropper|100Skins|Caser|Upgrader) · Розыгрыш)\n')
@@ -59,6 +60,8 @@ def classify(text):
 
 class Store:
     def __init__(self, path):
+        recipient = os.getenv('HARRY_FREE_USER_ID', '').strip()
+        self.harry_free_id = int(recipient) if re.fullmatch('[1-9][0-9]{0,17}', recipient) else None
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, timeout=30)
@@ -141,7 +144,8 @@ class Store:
             self.db.execute("UPDATE deliveries SET state='cancelled' WHERE user_id=? AND state='pending'", (user_id,))
 
     def enqueue(self, chat_id, message_id, categories, variants=None):
-        if not categories:
+        # Copied group posts have no verified HarryDropper condition.
+        if not categories or 'harrydropper' in categories:
             return
         with self.db:
             new = self.db.execute('INSERT OR IGNORE INTO posts VALUES(?,?)', (chat_id, message_id)).rowcount
@@ -158,13 +162,25 @@ class Store:
             """, (chat_id, message_id, json.dumps(keys), json.dumps(variants,ensure_ascii=False) if variants else None,
                   time.time(), *keys)).rowcount
 
-    def enqueue_generated(self, event_key, body, categories):
+    def enqueue_generated(self, event_key, body, categories, *, harry_deposit=False):
         """Queue a generated post without requiring a copyable group message."""
         if not body or not categories:
             return 0
         keys = sorted(set(categories) & set(CATEGORIES))
         if not keys:
             return 0
+        recipient = None
+        tags = keys
+        if 'harrydropper' in keys:
+            if keys != ['harrydropper']:
+                raise ValueError('HarryDropper must be delivered separately')
+            if harry_deposit is True:
+                # Internal tag only. It is never a selectable subscription.
+                tags = keys + [HD_DEPOSIT]
+            else:
+                recipient = self.harry_free_id
+                if not recipient:
+                    raise RuntimeError('Missing HarryDropper private recipient')
         digest = hashlib.sha256(str(event_key).encode('utf-8')).hexdigest()
         chat_id = -10**15 - (int(digest[:12], 16) & ((1 << 50) - 1))
         message_id = int(digest[12:28], 16) & ((1 << 62) - 1)
@@ -176,16 +192,23 @@ class Store:
             return self.db.execute(f"""
                 INSERT OR IGNORE INTO deliveries(user_id,chat_id,message_id,categories,body,queued_at)
                 SELECT id,?,?,?,?,? FROM users
-                WHERE active=1 AND banned=0 AND EXISTS (
+                WHERE active=1 AND banned=0 AND (?=0 OR id>0) AND (? IS NULL OR id=?) AND EXISTS (
                     SELECT 1 FROM preferences WHERE user_id=users.id AND category IN ({placeholders})
                 ) ORDER BY id
-            """, (chat_id, message_id, json.dumps(keys), body, time.time(), *keys)).rowcount
+            """, (chat_id, message_id, json.dumps(tags), body, time.time(),
+                  'harrydropper' in keys, recipient, recipient, *keys)).rowcount
 
     def pending(self):
         return self.db.execute("SELECT * FROM deliveries WHERE state='pending' AND due<=? ORDER BY id LIMIT 50", (time.time(),)).fetchall()
 
     def still_wanted(self, row):
-        return not self.is_banned(row['user_id']) and bool(self.preferences(row['user_id']) & set(json.loads(row['categories'])))
+        categories = set(json.loads(row['categories']))
+        if 'harrydropper' in categories:
+            # Also protects pending rows restored from before the routing change.
+            if HD_DEPOSIT not in categories and row['user_id'] != self.harry_free_id:
+                return False
+            categories = {'harrydropper'}
+        return not self.is_banned(row['user_id']) and bool(self.preferences(row['user_id']) & categories)
 
     def finish(self, row_id, state):
         with self.db:

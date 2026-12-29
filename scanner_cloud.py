@@ -1278,10 +1278,11 @@ async def start_scanners(msg_queue, runtime=None):
             return True
         return runtime['store'].get(f'group_delivery:{site}', '0') == '1'
 
-    def personal_enqueue(body, categories, event_key):
+    def personal_enqueue(body, categories, event_key, *, harry_deposit=False):
         if runtime is None or not body:
             return 0
-        added = runtime['bot'].store.enqueue_generated(event_key, body, categories)
+        added = runtime['bot'].store.enqueue_generated(
+            event_key, body, categories, harry_deposit=harry_deposit)
         if added:
             runtime['bot'].delivery_ready.set()
             runtime['persist_event'].set()
@@ -1636,7 +1637,8 @@ async def start_scanners(msg_queue, runtime=None):
         tasks.append(asyncio.create_task(youtube.run(), name='youtube-raffles'))
 
         from harry_monitor import HarryMonitor, enable_owner_once
-        owners = runtime['bot'].admin.owners
+        recipient = runtime['store'].harry_free_id
+        owners = {recipient} if recipient else set()
         if enable_owner_once(runtime['store'], owners):
             runtime['persist_event'].set()
             timing_log.info('HarryDropper owner subscription enabled')
@@ -1644,6 +1646,7 @@ async def start_scanners(msg_queue, runtime=None):
                              save_giveaways, msg_queue.status)
         harry.summary['owner_enabled'] = any(
             'harrydropper' in runtime['store'].preferences(uid) for uid in owners)
+        harry.summary['recipient_configured'] = bool(recipient)
         tasks.append(asyncio.create_task(harry.run(), name='harrydropper-private'))
 
         raffle_monitor = CS2GoldRaffleMonitor(

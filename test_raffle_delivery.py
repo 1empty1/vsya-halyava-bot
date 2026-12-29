@@ -42,7 +42,8 @@ class GroupDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restarted.raffles(base+'01848/?from=Nem3c', 'KICK', 'nem3c', []), 0)
         await restarted.flush()
         self.send.assert_not_awaited()
-        posts = [body for body, sites, key in self.personal if sites == {'harrydropper'}]
+        self.assertFalse(self.personal)
+        posts = [body for body, in self.db.execute('SELECT body FROM harry_checks')]
         self.assertEqual(len(posts), 2)
         for url in (first, second, origin, 'https://twitch.tv/noxy_qqq'):
             self.assertTrue(any(url in post for post in posts))
@@ -84,7 +85,8 @@ class GroupDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.raffles(second+'?from=x', 'TWITCH', 'foo', []), 0)
         await self.queue.flush()
         self.send.assert_not_awaited()
-        posts = [body for body, sites, key in self.personal if sites == {'harrydropper'}]
+        self.assertFalse(self.personal)
+        posts = [body for body, in self.db.execute('SELECT body FROM harry_checks')]
         self.assertEqual(len(posts), 2)
         self.assertTrue(any('YouTube' in post and second in post and 'HarryDropper' in post for post in posts))
         self.assertTrue(any('https://kick.com/nem3c' in post and first in post for post in posts))

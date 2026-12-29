@@ -38,6 +38,8 @@ def links(text):
 
 def init(db):
     youtube_monitor.init(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS harry_checks(
+        code TEXT PRIMARY KEY, body TEXT NOT NULL, attempts INTEGER DEFAULT 0, due REAL DEFAULT 0)""")
     db.execute("""CREATE TABLE IF NOT EXISTS group_outbox(
         token INTEGER PRIMARY KEY, body TEXT NOT NULL, attempts INTEGER DEFAULT 0,
         due REAL DEFAULT 0, yt_site TEXT, yt_code TEXT)""")
@@ -112,6 +114,7 @@ class Outbox:
         self.personal_enqueue = personal_enqueue
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
+        self.harry_wake = asyncio.Event()
         self.blocked = 0
 
     def enqueue(self, bodies):
@@ -120,18 +123,24 @@ class Outbox:
                 put(db, body)
         self.wake.set()
 
-    def harry_private(self, code, body):
+    def check_harry(self, db, code, body):
+        # Reserve the lookup in the same transaction as the cross-source ID.
+        db.execute("INSERT OR IGNORE INTO harry_checks(code,body) VALUES(?,?)", (str(code), body))
+        self.harry_wake.set()
+
+    def harry_private(self, code, body, *, deposit):
         # A stable key in the bot DB also protects against a scanner checkpoint replay.
         if self.personal_enqueue is None:
             raise RuntimeError('Personal delivery is unavailable')
-        return self.personal_enqueue(body, {'harrydropper'}, 'harrydropper:' + str(code))
+        return self.personal_enqueue(body, {'harrydropper'}, 'harrydropper:' + str(code),
+                                     harry_deposit=deposit)
 
-    def harry_site(self, db, code, name, body):
+    def harry_site(self, db, code, name, body, *, deposit):
         url = 'https://harrydropper.io/giveaway/' + str(code)
         with db:
             if not reserve(db, name, 'harrydropper', 'id:' + str(code), url):
                 return False
-            self.harry_private(code, body)
+            self.harry_private(code, body, deposit=deposit)
         return True
 
     def raffles(self, text, platform, name, wheels, origin=None):
@@ -145,7 +154,7 @@ class Outbox:
             for site, key, url in items:
                 if reserve(db, name, site, key, url):
                     if site == 'harrydropper':
-                        self.harry_private(key[3:], feed.raffle('HarryDropper', url, platform, name, origin))
+                        self.check_harry(db, key[3:], feed.raffle('HarryDropper', url, platform, name, origin))
                         personal_count += 1
                     else:
                         accepted.append({'site': feed.raffle_site(site), 'url': url})
@@ -190,7 +199,8 @@ class Outbox:
                         # Old deployments may have left a public HarryDropper post pending.
                         if site == 'harrydropper' or body.startswith('🎁 <b>HarryDropper ·'):
                             old_code = code or next(harrydropper.giveaways(body))[1]
-                            self.harry_private(old_code, body)
+                            with db:
+                                self.check_harry(db, old_code, body)
                         else:
                             await asyncio.wait_for(self.send(body, token), timeout=45)
                     except Exception as exc:

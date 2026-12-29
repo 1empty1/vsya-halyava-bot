@@ -322,10 +322,11 @@ class Monitor:
             if site == 'harrydropper':
                 if self.outbox is None:
                     continue
-                self.outbox.harry_private(code, text)
             elif self.outbox is None:
                 await self.send(text)
             with self.db:
+                if site == 'harrydropper':
+                    self.outbox.check_harry(self.db, code, text)
                 queued = self.outbox is not None and site != 'harrydropper'
                 if queued:
                     from raffle_delivery import put

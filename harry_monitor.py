@@ -1,6 +1,7 @@
 """Read public streamer giveaways. Regular hourly draws share their ID sequence."""
 import asyncio
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from html import escape
 import logging
 import time
@@ -39,6 +40,27 @@ def enable_owner_once(store, owners):
                                (owner,)).rowcount)
 
 
+def requires_deposit(row):
+    """Only the site's explicit condition and a positive threshold permit fan-out."""
+    if row.get('condition') != 'deposit':
+        return False
+    try:
+        amount = Decimal(str(row.get('depositThreshold')))
+        return amount.is_finite() and amount > 0
+    except InvalidOperation:
+        return False
+
+
+def condition_text(row):
+    if requires_deposit(row):
+        return '💳 Мин. пополнение · ' + escape(str(row['depositThreshold'])) + ' ₽'
+    if row.get('condition') == 'registration':
+        return '🆕 Без депозита · нужна регистрация'
+    if row.get('condition') == 'free':
+        return '🆓 Без депозита'
+    return 'ℹ️ Проверь условия на сайте'
+
+
 def message(row):
     code = row['id']
     name = (row.get('organizer') or {}).get('name') or 'Не указан'
@@ -51,8 +73,7 @@ def message(row):
         lines.append('💰 Оценка на сайте · ' + label(prize['price']))
     if row.get('participantsCount') is not None:
         lines.append('👥 Участников · ' + label(row['participantsCount']))
-    if row.get('depositThreshold') is not None:
-        lines.append('💳 Мин. пополнение · ' + label(row['depositThreshold']))
+    lines.append(condition_text(row))
     if row.get('endMode') == 'manual':
         lines.append('🎙 Итоги подведёт стример')
     if row.get('endsAt'):
@@ -73,7 +94,9 @@ class HarryMonitor:
         self.anchor = BASELINE
         self.rotation = 0
         self.dirty = False
-        self.summary = status['harrydropper'] = dict(route='private', queued=0, errors=0)
+        self.summary = status['harrydropper'] = dict(
+            route='private', deposit='subscribers', non_deposit='owner_only',
+            queued=0, errors=0, subscriber_posts=0, owner_posts=0)
 
     def init(self):
         with self.db:
@@ -111,9 +134,49 @@ class HarryMonitor:
                 raise SiteError('Wrong giveaway')
             return row
 
+    def routed(self, code, deposit):
+        self.dirty = True
+        self.summary['queued'] += 1
+        self.summary['subscriber_posts' if deposit else 'owner_posts'] += 1
+        log.info('HarryDropper #%s private audience=%s', code, 'subscribers' if deposit else 'owner')
+
+    async def check_links(self):
+        """Validate chat and YouTube links without blocking their readers."""
+        rows = self.db.execute(
+            'SELECT code,body,attempts FROM harry_checks WHERE due<=? ORDER BY due,rowid LIMIT 4',
+            (time.time(),)).fetchall()
+        for i, (code, body, attempts) in enumerate(rows):
+            if i:
+                await asyncio.sleep(.35)
+            try:
+                row = await self.get(int(code))
+            except (SiteError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                if getattr(exc, 'delay', 0):
+                    raise
+                row = None
+                log.warning('HarryDropper #%s condition check failed: %s', code, type(exc).__name__)
+            if row is None and attempts < 2:
+                with self.db:
+                    self.db.execute('UPDATE harry_checks SET attempts=attempts+1,due=? WHERE code=?',
+                                    (time.time() + 30 * (attempts+1), code))
+                self.dirty = True
+                continue
+            with self.db:
+                if row is None or row['status'] == 'active':
+                    deposit = requires_deposit(row or {})
+                    text = body + '\n\n' + condition_text(row or {})
+                    self.outbox.harry_private(code, text, deposit=deposit)
+                    self.routed(code, deposit)
+                self.db.execute('DELETE FROM harry_checks WHERE code=?', (code,))
+            self.dirty = True
+        pending = self.db.execute('SELECT count(*) FROM harry_checks').fetchone()[0]
+        self.summary['pending_links'] = pending
+        return len(rows) == 4 and pending > 0
+
     async def check_once(self):
         if not hasattr(self, 'cursor'):
             self.init()
+        more_links = await self.check_links()
         if time.monotonic() >= self.next_anchor:
             try:
                 self.anchor = max(self.anchor, await self.get())
@@ -145,10 +208,9 @@ class HarryMonitor:
                     "SELECT 1 FROM yt_raffles WHERE site='harrydropper' AND code=?",
                     (str(code),)).fetchone():
                 name = (row.get('organizer') or {}).get('name') or 'HarryDropper'
-                if self.outbox.harry_site(self.db, code, str(name)[:160], message(row)):
-                    self.dirty = True
-                    self.summary['queued'] += 1
-                    log.info('HarryDropper #%s routed to private bot only', code)
+                deposit = requires_deposit(row)
+                if self.outbox.harry_site(self.db, code, str(name)[:160], message(row), deposit=deposit):
+                    self.routed(code, deposit)
             # Advance only after a successful lookup and handoff. A 404 alone
             # cannot advance the cursor past the known sequence.
             if code > self.cursor and (row or code <= self.anchor):
@@ -163,11 +225,12 @@ class HarryMonitor:
             log.info('HarryDropper polling ready cursor=%s route=private', self.cursor)
         self.summary.update(checked_at=int(time.time()), cursor=self.cursor, anchor=self.anchor,
                             last_error=None, checked_ids=len(ids))
-        return self.cursor < self.anchor
+        return more_links or self.cursor < self.anchor
 
     async def run(self):
         failures = 0
         while True:
+            self.outbox.harry_wake.clear()
             try:
                 catchup = await self.check_once()
                 failures = 0
@@ -180,4 +243,10 @@ class HarryMonitor:
                 reason = str(exc) if isinstance(exc, SiteError) else type(exc).__name__
                 self.summary.update(last_error=reason, errors=self.summary['errors']+1)
                 log.warning('HarryDropper retry in %ss: %s', delay, reason)
-            await asyncio.sleep(delay)
+            if failures or catchup:
+                await asyncio.sleep(delay)
+            else:
+                try:
+                    await asyncio.wait_for(self.outbox.harry_wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
