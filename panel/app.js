@@ -35,7 +35,7 @@ const brands = {
     '<path fill="#65f526" d="M3 3h6v6h2V7h2V5h2V3h6v6h-2v2h-2v2h2v2h2v6h-6v-2h-2v-2h-2v-2H9v6H3z"/>',
   ],
   VK: ['#327aff', '<path d="M2 5h4q1 9 5 10V5h4v6q3-1 5-6h4q-1 5-5 8 4 2 5 7h-4q-2-4-5-5v5Q3 21 2 5"/>'],
-  MagicDrop: ['#7950de', 'Sparkles'],
+  MagicDrop: ['#7950de', 'Gift'],
   Caser: ['#cf6930', 'Box'],
   Upgrader: ['#217e6e', 'TrendingUp'],
   DogDrop: ['#bd4c7b', 'Zap'],
@@ -84,7 +84,22 @@ function listing(a, icon, title, sub, extra = '') {
 }
 const tabs = (list, name, v) =>
   '<div class="tabs">' +
-  list.map((t, k) => button(name + ':' + k, t, k === v ? 'on' : '')).join('') +
+  list
+    .map(
+      (t, k) =>
+        '<button type="button" aria-pressed="' +
+        (k === v) +
+        '" class="' +
+        (k === v ? 'on' : '') +
+        '" data-a="' +
+        name +
+        ':' +
+        k +
+        '">' +
+        t +
+        '</button>',
+    )
+    .join('') +
   '</div>'
 const select = (id, list, v) =>
   '<select id="' +
@@ -139,6 +154,7 @@ function toast(t) {
 }
 function page(k) {
   panel.close()
+  $('#note').classList.remove('show')
   state.page = k
   render()
   window.scrollTo(0, 0)
@@ -200,9 +216,20 @@ function partnerPicker(names) {
     '</div></fieldset>'
   )
 }
+function updateSelection() {
+  const selected = selectedPartners()
+  const save = panel.querySelector('[data-a^="savech:"]')
+  let changed = false
+  if (save) {
+    const current = D.sources[Number(save.dataset.a.split(':')[1])].sites
+    changed = current.length !== selected.length || selected.some((n) => !current.includes(n))
+    save.disabled = !changed
+  }
+  $('#partnerCount').textContent =
+    selected.length + ' из ' + allbrands.length + (changed ? ' · Не сохранено' : '')
+}
 panel.addEventListener('change', (e) => {
-  if (e.target.name === 'partner')
-    $('#partnerCount').textContent = selectedPartners().length + ' из ' + allbrands.length
+  if (e.target.name === 'partner') updateSelection()
 })
 const initData = new URLSearchParams(location.hash.slice(1)).get('tgWebAppData')
 const native = window.TelegramWebviewProxy
@@ -288,8 +315,8 @@ function confirm(title, body, action, id, value, extra = {}, danger = false) {
 function back() {
   trail.pop()
   if (!trail.length) return panel.close()
-  const { a, scroll } = trail.pop()
-  handle(a, true)
+  const { a, scroll, edits } = trail.pop()
+  handle(a, true, edits)
   panel.scrollTop = scroll
 }
 async function sync(change) {
@@ -387,7 +414,7 @@ function eventDetail(e) {
       (steps ? '<ol class="timeline">' + steps + '</ol>' : '') +
       (e.seconds != null ? line('До группы', duration(e.seconds)) : '') +
       (e.status === 'Дубль' ? banner('Ссылка уже встречалась. Повтор пропущен.') : '') +
-      button('page:3', 'Правила рассылки', 'link', 'ArrowRight'),
+      button('openRules', 'Правила рассылки', 'link', 'ArrowRight'),
   )
 }
 function chRow(c, k) {
@@ -408,8 +435,10 @@ function sourceResults() {
     qmatch([c.name, c.id, ...c.sites], state.channels)
   const count = D.sources.filter(test).length
   return (
-    '<div class="count">Найдено · ' +
+    '<div class="split resultInfo"><span class="count">Найдено · ' +
     count +
+    '</span>' +
+    button('jobs', 'Операции', 'link', 'History') +
     '</div>' +
     byId(D.sources, test, chRow, state.limit) +
     (count > state.limit
@@ -421,24 +450,21 @@ function sourceResults() {
 }
 function sources() {
   return (
-    sub(
-      'Один источник может работать с несколькими сайтами. Привязки помогают искать каналы и не ограничивают сканирование.',
-    ) +
+    sub('У канала может быть несколько сайтов. Привязки влияют только на поиск.') +
     '<div class="sortbar">' +
     input('channels', 'Имя, ID или сайт', state.channels) +
     select('source', ['Все платформы', ...platforms], state.platform) +
     select('brand', ['Все сайты', 'Без привязки', ...allbrands], state.brand) +
-    button('jobs', 'Операции', 'soft', 'History') +
     '</div>' +
     card('<div id="clist">' + sourceResults() + '</div>')
   )
 }
-function channel(c, k) {
+function channel(c, k, edits) {
   const tw = c.platform === 'TWITCH',
     tg = c.platform === 'TELEGRAM'
   popup(
     'Источник',
-    heading(platform(c), esc(c.name), platform(c) + ' · ' + esc(partnerNames(c.sites))) +
+    heading(platform(c), esc(c.name), platform(c)) +
       line('Состояние', c.paused ? 'На паузе' : c.label ? statusText(c.label) : 'В базе') +
       (tw || tg
         ? setting(
@@ -453,20 +479,21 @@ function channel(c, k) {
                 toggle('ocr:' + k, c.ocr, 'Распознавать фото'),
               )
             : '') +
-          partnerPicker(c.sites) +
+          partnerPicker(edits ?? c.sites) +
           (tw
             ? setting(
-                'Из профиля и каталога',
+                'Сайты из профиля',
                 esc(partnerNames(c.auto)),
-                c.manual ? button('auto:' + k, 'Вернуть авто', 'soft') : badge('Авто'),
+                c.manual ? button('auto:' + k, 'Вернуть из профиля', 'soft') : '',
               )
             : '') +
-          '<div class="btns">' +
-          button('savech:' + k, 'Сохранить сайты', 'primary', 'Check') +
-          button('remove:' + k, 'Удалить из сканера', 'btn dangerText') +
-          '</div>'
+          '<div class="saveSites">' +
+          button('savech:' + k, 'Сохранить сайты', 'primary') +
+          '</div>' +
+          button('remove:' + k, 'Удалить из сканера', 'link dangerText')
         : banner('Для этой платформы доступен просмотр.')),
   )
+  if (tw || tg) updateSelection()
 }
 function addChannel(restore) {
   if (!restore)
@@ -595,7 +622,7 @@ function rule(k, restore) {
     owner: ownerLabel,
     group: 'Публикация в общем чате',
     subscribers:
-      'Активная подписка на ' +
+      'Подписаны на ' +
       esc(D.categories[routeCategory(key)]) +
       ' · ' +
       routeCount(key, { subscribers: true }),
@@ -618,9 +645,7 @@ function rule(k, restore) {
         )
         .join('') +
       '<output id="routeSummary"></output>' +
-      banner(
-        'Подписанный владелец входит в число подписчиков. В бот придёт одна копия. Действуют /stop и блокировки.',
-      ) +
+      '<p class="routeNote">Если владелец подписан, он получит одну копию. Команда /stop и блокировки действуют всегда.</p>' +
       (key === 'magicdrop'
         ? banner('При выключенной группе коды с фото приходят текстом со ссылкой на оригинал.')
         : '') +
@@ -632,6 +657,65 @@ function rule(k, restore) {
       '</div>',
   )
   updateRoute()
+}
+function ruleDirectory() {
+  const columns = Object.keys(recipients)
+  const header =
+    '<div class="ruleColumns" aria-hidden="true"><span>Сайт</span><span>Тип публикации</span>' +
+    Object.values(recipients)
+      .map((t) => '<span>' + t + '</span>')
+      .join('') +
+    '</div>'
+  const sites = [...new Set(rules.map((r) => r[0]))]
+  return (
+    '<div class="directory">' +
+    header +
+    sites
+      .map((name) => {
+        const items = byId(
+          rules,
+          (r) => r[0] === name,
+          ([site, title, key], k) => {
+            const flags = D.routes[key]
+            const summary = dest(flags)
+            const marks = columns
+              .map(
+                (id) =>
+                  '<span aria-hidden="true" class="mark' +
+                  (flags[id] ? ' enabled' : '') +
+                  '">' +
+                  (flags[id] ? i('Check') : '–') +
+                  '</span>',
+              )
+              .join('')
+            return (
+              '<button type="button" class="ruleEntry" data-a="rule:' +
+              k +
+              '" aria-label="' +
+              site +
+              ' · ' +
+              title +
+              ' · ' +
+              summary +
+              '"><span class="publication">' +
+              title +
+              '</span>' +
+              marks +
+              '<span class="routeText">' +
+              summary +
+              '</span><span class="go">' +
+              i('ChevronRight') +
+              '</span></button>'
+            )
+          },
+        )
+        return (
+          '<section class="ruleGroup"><h2>' + logo(name) + name + '</h2><div>' + items + '</div></section>'
+        )
+      })
+      .join('') +
+    '</div>'
+  )
 }
 function delivery() {
   const count = (D.totals.pending || 0) + (D.totals.failed || 0)
@@ -645,8 +729,7 @@ function delivery() {
     ),
   )
   return (
-    sub('Выбери, кому отправлять каждый тип публикаций.') +
-    '<div class="sortbar">' +
+    '<div class="sortbar routeTabs">' +
     tabs(['Правила', 'Очередь · ' + count], 'sendtab', state.sendtab) +
     '</div>' +
     (state.sendtab
@@ -661,7 +744,7 @@ function delivery() {
               ' с отказом. Показаны последние 80 записей.',
           ) + card(rows.join('') || empty('Очередь личных сообщений пуста')),
         )
-      : card(rules.map(ruleRow).join('')))
+      : ruleDirectory())
   )
 }
 function caseRows() {
@@ -738,7 +821,7 @@ function sitesPage() {
     )
   )
 }
-function site(key) {
+function site(key, edits) {
   const s = D.sites[key],
     name = siteName(key)
   popup(
@@ -755,7 +838,7 @@ function site(key) {
           select(
             'delay',
             s.choices.map((n) => n + ' с'),
-            s.interval + ' с',
+            edits || s.interval + ' с',
           ),
         ) +
         line('Последняя проверка', stamp(s.at)) +
@@ -767,6 +850,9 @@ function site(key) {
         '</div>'
       : '') +
       button('related:' + key, 'Связанные источники', 'link', 'Radio') +
+      (rules.some((r) => r[0] === name)
+        ? section('Рассылка') + byId(rules, (r) => r[0] === name, ruleRow)
+        : '') +
       (key === 'caser'
         ? section('Профили Caser · ' + D.profiles.length) +
           '<div class="stack">' +
@@ -776,9 +862,6 @@ function site(key) {
           '</div><div id="caselist">' +
           caseRows() +
           '</div>'
-        : '') +
-      (rules.some((r) => r[0] === name)
-        ? section('Рассылка') + byId(rules, (r) => r[0] === name, ruleRow)
         : ''),
   )
 }
@@ -808,7 +891,7 @@ const userRow = (u, k) =>
     'user:' + k,
     ico('UserRound'),
     userLabel(u),
-    esc(u.name) + ' · ' + u.id,
+    esc([u.login ? u.name : '', u.id].filter(Boolean).join(' · ')),
     u.owner
       ? locked('Владелец')
       : u.banned
@@ -833,7 +916,7 @@ function users() {
     '<div class="sortbar">' +
     input('peoplesearch', 'Имя, @username или ID', state.peoplesearch) +
     tabs(['Все', 'Активные', 'Бан'], 'userfilter', state.userfilter) +
-    button('audience', 'Подписки', 'soft', 'Users') +
+    button('subscriptions', 'Подписки', 'soft', 'Users') +
     '</div>' +
     card('<div id="ulist">' + userResults() + '</div>')
   )
@@ -925,10 +1008,15 @@ function results() {
 
 function startDialog(a) {
   if (!panel.open) trail = []
-  if (trail.length) trail.at(-1).scroll = panel.scrollTop
+  if (trail.length) {
+    const entry = trail.at(-1)
+    entry.scroll = panel.scrollTop
+    if (entry.a.startsWith('ch:')) entry.edits = selectedPartners()
+    if (entry.a.startsWith('site:')) entry.edits = $('#delay')?.value
+  }
   trail.push({ a, scroll: 0 })
 }
-function handle(a, restore = false) {
+function handle(a, restore = false, edits) {
   if (busy) return
   const [cmd, arg] = a.split(':'),
     k = Number(arg)
@@ -966,6 +1054,9 @@ function handle(a, restore = false) {
       state.day = -1
       panel.close()
       return render()
+    case 'openRules':
+      state.sendtab = 0
+      return page(3)
     case 'queue':
       state.sendtab = 1
       return page(3)
@@ -982,7 +1073,12 @@ function handle(a, restore = false) {
       return
     case 'casefilter':
       state.casefilter = k
-      return site('caser')
+      $('#caselist').innerHTML = caseRows()
+      panel.querySelectorAll('[data-a^="casefilter:"]').forEach((el, j) => {
+        el.classList.toggle('on', j === k)
+        el.setAttribute('aria-pressed', j === k)
+      })
+      return
     case 'audience': {
       routeDraft[arg] = !routeDraft[arg]
       panel.querySelector('[data-a="audience:' + arg + '"]').setAttribute('aria-checked', routeDraft[arg])
@@ -1049,7 +1145,7 @@ function handle(a, restore = false) {
           .map((d) => line(d.date, d.known ? d.promo + ' промо · ' + d.raffle + ' розыгрышей' : 'Нет данных'))
           .join('') +
           banner(
-            'Медиана рассчитана по доступным замерам от публикации Telegram до отправки в группу. Журнал хранит до 400 последних событий.',
+            'Задержка — медиана времени от публикации в Telegram до отправки в группу. Журнал хранит до 400 событий.',
           ),
       )
     case 'event':
@@ -1061,7 +1157,7 @@ function handle(a, restore = false) {
           empty('Нет операций'),
       )
     case 'ch':
-      return channel(c, k)
+      return channel(c, k, edits)
     case 'add':
       return addChannel(restore)
     case 'pause':
@@ -1096,7 +1192,7 @@ function handle(a, restore = false) {
         true,
       )
     case 'site':
-      return site(arg)
+      return site(arg, edits)
     case 'sitePause':
       return confirm(
         siteName(arg),
@@ -1148,11 +1244,15 @@ function handle(a, restore = false) {
         heading(r[0], r[1], r[0]) +
           line('Сейчас', dest(D.routes[r[2]])) +
           line('После', dest(routeDraft)) +
-          banner('Правило действует для новых публикаций. Старые сообщения повторно не отправятся.') +
-          (routeDraft.owner ? banner('Владелец будет получать сообщения даже без подписки на сайт.') : '') +
+          '<div class="routeConfirm"><small>Изменение коснётся только новых публикаций.' +
+          (routeDraft.owner && (!D.routes[r[2]].owner || D.legacy_owner.includes(r[2]))
+            ? ' Владелец получит их даже без подписки на сайт.'
+            : '') +
+          '</small>' +
           (routeDraft.group && !D.routes[r[2]].group
             ? banner('Эти публикации увидит вся группа.', 'TriangleAlert')
-            : ''),
+            : '') +
+          '</div>',
         'route',
         r[2],
         { ...routeDraft },
@@ -1208,7 +1308,7 @@ function handle(a, restore = false) {
         {},
         !u.banned,
       )
-    case 'audience':
+    case 'subscriptions':
       return popup(
         'Подписки',
         Object.entries(D.categories)
@@ -1295,9 +1395,11 @@ function render() {
     title +
     '" title="' +
     title +
-    '" class="nav ' +
-    (k === state.page ? 'chosen' : '') +
-    '" data-a="page:' +
+    '" class="nav' +
+    (k === state.page ? ' chosen' : '') +
+    '"' +
+    (k === state.page ? ' aria-current="page"' : '') +
+    ' data-a="page:' +
     k +
     '">' +
     i(ic) +
@@ -1312,7 +1414,9 @@ function render() {
     s.storage_ok !== false
   const identity = D.users.find((v) => v.id === D.uid)
   const health =
-    '<button data-a="problems" class="health ' +
+    '<button data-a="problems" aria-label="' +
+    (connected ? 'В сети' : 'Проверить подключения') +
+    '" class="health ' +
     (connected ? 'ok' : 'warn') +
     '"><span class="dot"></span>' +
     (connected ? 'В сети' : 'Проверить') +
@@ -1353,14 +1457,17 @@ function render() {
     refresh +
     '<div class="mob">' +
     find +
-    '</div><button class="primary" aria-label="Добавить источник" data-a="add">' +
-    i('Plus') +
-    '<span class="desk">Добавить источник</span></button></header>' +
+    '</div>' +
+    (state.page < 2
+      ? '<button class="primary" aria-label="Добавить источник" data-a="add">' +
+        i('Plus') +
+        '<span class="desk">Добавить источник</span></button>'
+      : '') +
+    '</header>' +
     [home, sources, sitesPage, delivery, users, system][state.page]() +
     '<div class="foot"><span>Обновлено в ' +
     clock(D.now) +
     ' МСК</span>' +
-    button('refresh', 'Обновить', 'link', 'RefreshCw') +
     '</div></div></main>' +
     '<div class="bottom mob">' +
     nav.slice(0, 4).map(item).join('') +
@@ -1451,15 +1558,18 @@ function home() {
   const range = state.day >= 0 ? D.days[p].date : ['Сегодня', 'Вчера', 'За 7 дней'][p]
   const stats =
     '<section class="activity"><div class="split">' +
-    button('stats', 'Активность за неделю ' + i('ArrowUpRight'), 'titlelink') +
+    '<h2>Сводка</h2>' +
     button('period', range + i('ChevronDown'), 'period') +
     '</div>' +
     '<div class="metrics">' +
-    ['Промокоды', 'Розыгрыши', 'Медиана задержки']
+    ['Промокоды', 'Розыгрыши', 'Задержка']
       .map((v, k) => '<div><small>' + v + '</small><strong>' + values[k] + '</strong></div>')
       .join('') +
     '</div>' +
-    plot() +
+    button('stats', 'Последние 7 дней' + i('ArrowUpRight'), 'chartTitle') +
+    (D.days.filter((d) => d.known).length > 1
+      ? plot()
+      : '<p class="historyNote">График появится, когда будут данные за два дня.</p>') +
     '</section>'
   const networks = platforms
     .map((name, k) => {
@@ -1471,10 +1581,24 @@ function home() {
         statusText(s.kick),
         statusText(s.vk),
       ][k]
-      return button(
-        'platform:' + k,
-        logo(name) + '<b>' + name + '</b><small>' + desc + '</small><strong>' + count + '</strong>',
-        'networkRow',
+      return (
+        '<button type="button" class="networkRow" data-a="platform:' +
+        k +
+        '" aria-label="' +
+        name +
+        ' · ' +
+        count +
+        ' · ' +
+        desc +
+        '">' +
+        logo(name) +
+        '<b>' +
+        name +
+        '</b><small>' +
+        desc +
+        '</small><strong>' +
+        count +
+        '</strong></button>'
       )
     })
     .join('')

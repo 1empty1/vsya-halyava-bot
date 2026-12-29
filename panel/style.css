@@ -51,7 +51,7 @@ body {
     14px/1.5 golos-text,
     Arial,
     sans-serif;
-  letter-spacing: -0.015em;
+  letter-spacing: normal;
 }
 button,
 input,
@@ -104,7 +104,7 @@ h2,
 h3,
 .titlelink {
   font-weight: 580;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.022em;
 }
 h1 {
   font-size: 29px;
@@ -370,6 +370,7 @@ header {
   margin-bottom: 33px;
 }
 .health {
+  min-height: 36px;
   font-size: 12px;
   font-weight: 480;
   color: var(--ok);
@@ -1313,7 +1314,7 @@ a.url svg {
   }
   .sample span,
   .axis span {
-    font-size: 9.5px;
+    font-size: 10.5px;
   }
   .metrics {
     margin: 15px 0 12px;
@@ -1409,7 +1410,7 @@ a.url svg {
     padding: 13px 0;
   }
   .listing b {
-    font-size: 13px;
+    font-size: 14px;
   }
   .listing small,
   .setting small {
@@ -1491,7 +1492,7 @@ a.url svg {
     font-size: 10.5px;
   }
   .metrics {
-    grid-template-columns: 0.91fr 0.93fr 1.2fr;
+    grid-template-columns: 1.1fr 1.1fr 1fr;
   }
 }
 @media (max-width: 370px) {
@@ -1499,11 +1500,12 @@ a.url svg {
     padding-inline: 12px;
   }
   .headtitle .health {
+    min-width: 32px;
     font-size: 0;
     gap: 0;
   }
   .metrics small {
-    font-size: 9.5px;
+    font-size: 10.5px;
   }
   .metrics strong {
     font-size: 21px;
@@ -1566,7 +1568,7 @@ a.url svg {
 }
 .destinations {
   font-size: 13px;
-  color: var(--ok);
+  color: var(--muted);
   text-align: right;
   text-wrap: balance;
   max-width: 42%;
@@ -1592,5 +1594,278 @@ a.url svg {
     max-width: none;
     text-align: left;
     font-size: 12px;
+  }
+}
+
+/* Compare audiences across a site's publication types. */
+.directory {
+  --site: clamp(136px, 19%, 210px);
+  --flag: clamp(98px, 10vw, 148px);
+  --arrow: 32px;
+  border-bottom: 1px solid var(--line);
+}
+.ruleColumns,
+.ruleEntry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, var(--flag)) var(--arrow);
+  align-items: center;
+  gap: 0;
+  width: 100%;
+  text-align: center;
+}
+.ruleColumns {
+  grid-template-columns: var(--site) minmax(0, 1fr) repeat(3, var(--flag)) var(--arrow);
+  min-height: 42px;
+  color: var(--muted);
+  font-size: 12px;
+  background: var(--panel);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.ruleColumns span:nth-child(-n + 2),
+.publication {
+  text-align: left;
+}
+.ruleColumns span:first-child,
+.ruleGroup h2 {
+  padding-left: 14px;
+}
+.ruleGroup {
+  display: grid;
+  grid-template-columns: var(--site) minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+}
+.ruleGroup h2 .siteicon {
+  display: none;
+}
+.ruleGroup h2 {
+  font-size: 15px;
+  letter-spacing: -0.02em;
+  line-height: 22px;
+  padding-top: 16px;
+}
+.ruleEntry {
+  min-height: 54px;
+  color: #dadbda;
+}
+.ruleEntry + .ruleEntry {
+  border-top: 1px solid #ffffff0c;
+}
+.publication {
+  padding: 12px 8px 12px 0;
+}
+.mark {
+  color: #63666a;
+  display: grid;
+  place-items: center;
+}
+.mark.enabled {
+  color: var(--accent);
+}
+.mark svg {
+  width: 17px;
+  height: 17px;
+  stroke-width: 2.3;
+}
+.ruleEntry .go {
+  justify-self: center;
+}
+.routeText {
+  display: none;
+}
+.ruleEntry:hover .go {
+  color: var(--accent);
+}
+.routeTabs {
+  margin: 0 0 16px;
+}
+.routeTabs .tabs {
+  gap: 20px;
+}
+.routeTabs .tabs button {
+  background: transparent;
+  border-radius: 0;
+  padding: 0 0 10px;
+  font-size: 14px;
+  min-height: 38px;
+  flex: none;
+  border-bottom: 2px solid transparent;
+}
+.routeTabs .tabs button.on {
+  border-bottom-color: var(--accent);
+}
+.routeConfirm {
+  margin-top: 18px;
+  display: grid;
+  gap: 10px;
+}
+.routeConfirm .banner {
+  margin: 0;
+  background: transparent;
+  border-left: 2px solid var(--warn);
+  color: var(--warn);
+  padding: 5px 10px;
+}
+.dialogbody:has(.routeNote),
+.dialogbody:has(.routeConfirm) {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 80px);
+  padding-bottom: 0;
+}
+.dialogbody:has(.routeNote) .btns:has(#routeSave) {
+  margin-top: auto;
+}
+.dialogbody:has(.routeConfirm) .btns {
+  margin-top: auto;
+  padding: 18px 0 calc(14px + env(safe-area-inset-bottom));
+}
+.dialogbody:has(.routeConfirm) .primary {
+  flex: 1;
+}
+.routeNote {
+  padding-bottom: 18px;
+}
+.routeNote,
+.historyNote {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+#routeSummary {
+  white-space: pre-wrap;
+  color: var(--text);
+  font-weight: 550;
+}
+.btns:has(#routeSave),
+.saveSites {
+  position: sticky;
+  bottom: 0;
+  background: var(--panel);
+  padding: 14px 0 calc(14px + env(safe-area-inset-bottom));
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  z-index: 1;
+}
+#routeSave {
+  flex: 1;
+}
+.saveSites button {
+  width: 100%;
+  min-height: 44px;
+}
+.saveSites button:disabled {
+  background: var(--dim);
+  color: var(--muted);
+  cursor: default;
+}
+.dialogbody .link.dangerText {
+  color: var(--bad);
+  margin-top: 8px;
+}
+.resultInfo .link {
+  margin: 0;
+  min-height: 42px;
+  font-size: 13px;
+}
+.chartTitle {
+  color: var(--muted);
+  font-size: 13px;
+  min-height: 32px;
+  margin-bottom: 8px;
+}
+.chartTitle svg {
+  width: 14px;
+}
+.siteicon,
+.siteicon[style*='7950de'] {
+  background: transparent;
+  border: 0;
+  color: color-mix(in srgb, var(--color) 70%, white);
+}
+.siteicon svg {
+  width: 19px;
+  height: 19px;
+}
+@media (min-width: 741px) {
+  .foot {
+    display: none;
+  }
+  .metrics {
+    margin: 18px 0 10px;
+  }
+}
+@media (max-width: 740px) {
+  .ruleColumns,
+  .mark {
+    display: none;
+  }
+  .ruleGroup {
+    display: block;
+    padding: 16px 0 4px;
+  }
+  .ruleGroup h2 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0;
+    font-size: 16px;
+  }
+  .ruleGroup h2 .siteicon {
+    display: inline-flex;
+    width: 20px;
+    height: 20px;
+  }
+  .ruleGroup > div {
+    margin-left: 28px;
+  }
+  .ruleEntry {
+    grid-template-columns: minmax(0, 1fr) 18px;
+    padding: 10px 0;
+    gap: 2px 10px;
+    text-align: left;
+  }
+  .ruleEntry .go {
+    grid-column: 2;
+    grid-row: 1/3;
+    justify-self: end;
+  }
+  .publication {
+    padding: 0;
+  }
+  .routeText {
+    display: block;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .routeTabs {
+    margin: 0 0 -1px;
+  }
+  .activity .metrics small {
+    font-size: 12px;
+  }
+  .networkRow {
+    min-height: 40px;
+  }
+  .headtitle:has(h1) .health {
+    margin-left: 0;
+  }
+  .sortbar select {
+    min-width: 0;
+    min-height: 42px;
+  }
+  .dialoghead .square {
+    width: 40px;
+    height: 40px;
+  }
+}
+@media (max-width: 370px) {
+  .activity .metrics small {
+    font-size: 11px;
+  }
+  .sortbar:has(#channels) select {
+    font-size: 12px;
+    padding-inline: 3px;
   }
 }
