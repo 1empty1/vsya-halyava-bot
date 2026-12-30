@@ -80,6 +80,55 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self.check.poll()
 
+    async def test_timeout_prevents_rapid_return_to_rate_limited_cadence(self):
+        self.client.side_effect = TimeoutError()
+        await self.check.poll()
+        self.client.side_effect = None
+        self.client.return_value = result()
+        for _ in range(60):
+            await self.check.poll()
+        self.assertEqual(self.check.interval, 4)
+        self.check.recover_at = 0
+        for _ in range(30):
+            await self.check.poll()
+        self.assertEqual(self.check.interval, 3)
+
+    async def test_reconnect_cancels_request_but_not_polling(self):
+        # Telethon disconnect cancels an outstanding RPC future directly.
+        rpc = asyncio.get_running_loop().create_future()
+        rpc.cancel()
+
+        async def request(_):
+            if self.client.await_count == 1:
+                return await rpc
+            return result(sample())
+
+        self.client.side_effect = request
+        with patch('recent_dialogs.time.time', return_value=105), patch(
+                'recent_dialogs.asyncio.sleep', side_effect=[None, asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.check.run()
+        self.handler.assert_awaited_once()
+        self.assertEqual(self.check.stats['ok'], 1)
+        self.assertEqual(self.check.stats['interrupted'], 1)
+        self.assertIsNone(self.check.stats['last_error'])
+
+    async def test_shutdown_stops_a_live_rpc(self):
+        started = asyncio.Event()
+
+        async def request(_):
+            started.set()
+            await asyncio.Future()
+
+        self.client.side_effect = request
+        task = asyncio.create_task(self.check.run())
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=1)
+        self.assertIn(task, done)
+        self.assertTrue(task.cancelled())
+        self.client.assert_awaited_once()
+
     def test_preserve_first_arrival_but_allow_edits(self):
         journal = Journal({})
         journal.received('link', 10, 1)

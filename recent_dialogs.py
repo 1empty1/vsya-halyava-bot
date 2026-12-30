@@ -22,10 +22,22 @@ class RecentDialogs:
         self.failures = 0
         self.successes = 0
         self.interval = 4
+        self.minimum = 2
+        self.recover_at = 0
         self.report_at = 0
         self.stats = status['telegram_dialogs'] = dict(
             started_at=None, interval=self.interval, calls=0, ok=0, errors=0, flood=0,
-            candidates=0, archived_seen=0, last_ok=None, retry_at=None, last_error=None)
+            candidates=0, archived_seen=0, last_ok=None, retry_at=None, last_error=None,
+            interrupted=0, slow=0, minimum=self.minimum)
+
+    def slow_down(self):
+        # Telethon can sleep on short flood waits internally, resulting in
+        # a slow reply or a timeout instead of a visible FloodWaitError.
+        self.minimum = min(6, max(4, self.minimum + 1))
+        self.recover_at = time.monotonic() + 1800
+        self.successes = 0
+        self.interval = min(60, max(self.minimum, self.interval * 2))
+        self.stats.update(minimum=self.minimum, interval=self.interval)
 
     async def process(self, result, now):
         # Never read private-chat text, and don't use iter_dialogs here: it also
@@ -87,7 +99,10 @@ class RecentDialogs:
             wait = getattr(exc, 'seconds', 0) or 0
             if wait:
                 self.stats['flood'] += 1
-            self.interval = min(60, max(5, self.interval * 2))
+            if wait or isinstance(exc, TimeoutError):
+                self.slow_down()
+            else:
+                self.interval = min(60, max(5, self.interval * 2))
             delay = max(wait + 2, 15 * 2**self.failures)
             self.stats.update(last_error=type(exc).__name__, retry_at=int(time.time()+delay),
                               interval=self.interval)
@@ -99,10 +114,14 @@ class RecentDialogs:
         # Only accelerate after stable responses. A slow RPC or a timeout backs off
         # this task alone, never the push handler or the other monitors.
         if rpc > 2:
-            self.interval = min(60, max(5, self.interval * 2))
-            self.successes = 0
-        elif self.successes >= 30 and self.interval > 2:
-            self.interval = max(2, self.interval // 2)
+            self.stats['slow'] += 1
+            self.slow_down()
+        elif self.successes >= 30:
+            if self.minimum > 2 and start >= self.recover_at:
+                self.minimum -= 1
+                self.recover_at = start + 1800
+                self.stats['minimum'] = self.minimum
+            self.interval = max(self.minimum, self.interval // 2)
             self.successes = 0
         self.stats['ok'] += 1
         self.stats.update(last_ok=int(now), rpc_ms=round(rpc * 1000), interval=self.interval,
@@ -116,4 +135,17 @@ class RecentDialogs:
 
     async def run(self):
         while True:
-            await asyncio.sleep(await self.poll())
+            try:
+                delay = await self.poll()
+            except asyncio.CancelledError:
+                # A disconnected Telethon sender cancels the RPC future, not
+                # this task. Only a task cancellation means scanner shutdown.
+                if asyncio.current_task().cancelling():
+                    raise
+                self.successes = 0
+                self.stats['interrupted'] += 1
+                delay = max(2, self.interval)
+                self.stats.update(last_error='Interrupted', retry_at=int(time.time()+delay))
+                self.report_at = 0
+                log.warning('TG dialogs interrupted, retrying after reconnect in %ss', delay)
+            await asyncio.sleep(delay)

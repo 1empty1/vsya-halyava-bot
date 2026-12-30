@@ -217,7 +217,11 @@ async def priority_history(client, resolver, enabled, handler, matches, status, 
                                                       message=message, from_history=True))
                     recent = current
         except asyncio.CancelledError:
-            raise
+            if asyncio.current_task().cancelling():
+                raise
+            # A cancelled request during reconnect must not disable the backup.
+            next_report = 0
+            log.warning('Telegram backup interrupted, retrying after reconnect in %ss', delay)
         except Exception as exc:
             failures = min(failures+1,6)
             delay = max(delay, 10 * 2**failures, getattr(exc,'seconds',0)+1)

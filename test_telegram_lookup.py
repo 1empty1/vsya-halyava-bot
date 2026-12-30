@@ -65,6 +65,17 @@ class PriorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(handler.await_args.args[0].from_history)
         get.assert_awaited_with(channel,limit=3)
 
+    async def test_cancelled_history_request_resumes_after_reconnect(self):
+        from unittest.mock import patch
+        from telegram_runtime import priority_history
+        get = AsyncMock(side_effect=[asyncio.CancelledError(), []])
+        client = SimpleNamespace(is_connected=lambda:True, get_messages=get)
+        resolver = SimpleNamespace(cache={5:SimpleNamespace(broadcast=True, username='deldaet')})
+        with patch('telegram_runtime.asyncio.sleep', side_effect=[None, asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await priority_history(client, resolver, lambda c:True, AsyncMock(), bool, {'telegram':'online'})
+        self.assertEqual(get.await_count, 2)
+
     async def test_flood_wait_and_disabled(self):
         from unittest.mock import patch
         from telegram_runtime import priority_history
