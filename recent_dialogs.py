@@ -7,22 +7,24 @@ from types import SimpleNamespace
 from telethon import utils
 from telethon.tl import types
 from telethon.tl.functions.messages import GetDialogsRequest
+from bandwidth import traffic
 
 log = logging.getLogger('scanner.telegram.dialogs')
 PAGE_SIZE = 12
 MAX_AGE = 15
+MIN_INTERVAL = 5
 
 
 class RecentDialogs:
     def __init__(self, client, status, enabled, matches, handler):
         self.client, self.status = client, status
         self.enabled, self.matches, self.handler = enabled, matches, handler
+        self.probe = None
         self.started = None
         self.recent = {}
         self.failures = 0
         self.successes = 0
-        self.interval = 4
-        self.minimum = 2
+        self.interval = self.minimum = MIN_INTERVAL
         self.recover_at = 0
         self.report_at = 0
         self.stats = status['telegram_dialogs'] = dict(
@@ -33,13 +35,14 @@ class RecentDialogs:
     def slow_down(self):
         # Telethon can sleep on short flood waits internally, resulting in
         # a slow reply or a timeout instead of a visible FloodWaitError.
-        self.minimum = min(6, max(4, self.minimum + 1))
+        self.minimum = min(30, self.minimum + 2)
         self.recover_at = time.monotonic() + 1800
         self.successes = 0
         self.interval = min(60, max(self.minimum, self.interval * 2))
         self.stats.update(minimum=self.minimum, interval=self.interval)
 
-    async def process(self, result, now):
+    async def process(self, result, now, *, peers=False):
+        arrived = time.monotonic()
         # Never read private-chat text, and don't use iter_dialogs here: it also
         # seeds the update state (pts), which should stay independent of this race.
         chats = {c.id: c for c in getattr(result, 'chats', ())
@@ -56,6 +59,8 @@ class RecentDialogs:
             peer = getattr(message, 'peer_id', None)
             if not isinstance(peer, types.PeerChannel) or tops.get(peer.channel_id) != message.id:
                 continue
+            if peers and peer.channel_id not in self.probe.selected:
+                continue
             stamp = getattr(message, 'date', None)
             if not stamp or getattr(message, 'out', False) or getattr(message, 'action', None):
                 continue
@@ -67,7 +72,14 @@ class RecentDialogs:
                 continue
             self.recent[key] = published + MAX_AGE
             chat = chats[peer.channel_id]
-            if not self.enabled(chat) or not self.matches(message):
+            if not self.enabled(chat):
+                continue
+            matched = self.matches(message)
+            if peers:
+                self.probe.observe(message, arrived, matched, 'peers')
+                if not self.probe.live:
+                    continue
+            if not matched:
                 continue
             self.stats['candidates'] += 1
             await self.handler(SimpleNamespace(chat=chat, chat_id=utils.get_peer_id(peer),
@@ -81,19 +93,26 @@ class RecentDialogs:
             self.stats['started_at'] = int(self.started)
         start = time.monotonic()
         self.stats['calls'] += 1
+        peers = False
         try:
             # One page, no pagination, no folder filter, no read acknowledgements.
-            request = GetDialogsRequest(offset_date=None, offset_id=0, offset_peer=types.InputPeerEmpty(),
-                                        limit=PAGE_SIZE, hash=0, exclude_pinned=False, folder_id=None)
+            request = self.probe.request() if self.probe else None
+            peers = request is not None
+            if not peers:
+                request = GetDialogsRequest(offset_date=None, offset_id=0, offset_peer=types.InputPeerEmpty(),
+                                            limit=PAGE_SIZE, hash=0, exclude_pinned=False, folder_id=None)
             async with asyncio.timeout(8):
                 result = await self.client(request)
             rpc = time.monotonic() - start
             now = time.time()
-            await self.process(result, now)
+            if not peers or self.probe.check(result):
+                await self.process(result, now, peers=peers)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self.successes = 0
+            if peers:
+                self.probe.valid = 0
             self.failures = min(6, self.failures + 1)
             self.stats['errors'] += 1
             wait = getattr(exc, 'seconds', 0) or 0
@@ -103,6 +122,9 @@ class RecentDialogs:
                 self.slow_down()
             else:
                 self.interval = min(60, max(5, self.interval * 2))
+            if self.probe and (peers or start >= self.probe.resume_at) and (
+                    self.failures >= 3 or (not wait and not isinstance(exc, TimeoutError))):
+                self.probe.fallback()
             delay = max(wait + 2, 15 * 2**self.failures)
             self.stats.update(last_error=type(exc).__name__, retry_at=int(time.time()+delay),
                               interval=self.interval)
@@ -117,12 +139,14 @@ class RecentDialogs:
             self.stats['slow'] += 1
             self.slow_down()
         elif self.successes >= 30:
-            if self.minimum > 2 and start >= self.recover_at:
-                self.minimum -= 1
+            if self.minimum > MIN_INTERVAL and start >= self.recover_at:
+                self.minimum = max(MIN_INTERVAL, self.minimum-2)
                 self.recover_at = start + 1800
                 self.stats['minimum'] = self.minimum
             self.interval = max(self.minimum, self.interval // 2)
             self.successes = 0
+        if peers and traffic.factor >= 12:
+            self.interval = max(6, self.interval)
         self.stats['ok'] += 1
         self.stats.update(last_ok=int(now), rpc_ms=round(rpc * 1000), interval=self.interval,
                           retry_at=None, last_error=None)

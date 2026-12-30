@@ -59,7 +59,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(30):
             await self.check.poll()
         self.assertEqual(self.client.await_count, 30)
-        self.assertEqual(self.check.interval, 2)
+        self.assertEqual(self.check.interval, 5)
         request = self.client.await_args.args[0]
         self.assertIsNone(request.folder_id)
         self.assertEqual(request.limit, PAGE_SIZE)
@@ -87,11 +87,11 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.client.return_value = result()
         for _ in range(60):
             await self.check.poll()
-        self.assertEqual(self.check.interval, 4)
+        self.assertEqual(self.check.interval, 7)
         self.check.recover_at = 0
         for _ in range(30):
             await self.check.poll()
-        self.assertEqual(self.check.interval, 3)
+        self.assertEqual(self.check.interval, 5)
 
     async def test_reconnect_cancels_request_but_not_polling(self):
         # Telethon disconnect cancels an outstanding RPC future directly.

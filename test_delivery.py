@@ -206,3 +206,28 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.make_outbox().enqueue([feed.magic_post('TWITCH', 'channel', None, ['promo'])])
         await asyncio.wait_for(promo.wait(), .5)
         release.set()
+
+    async def test_owner_gets_first_free_slot_and_is_timed_without_user_id(self):
+        import feed
+        import time
+        from types import SimpleNamespace
+        from panel_events import Journal
+        uid = 987654321
+        self.bot.admin = SimpleNamespace(owners={uid})
+        for recipient in (2,3,4,5,6,uid):
+            self.store.toggle(recipient, 'magicdrop')
+        journal = self.app['panel_journal'] = Journal({})
+        box = self.make_outbox()
+        body = feed.magic_post('TELEGRAM', 'title', 'https://t.me/example/1', ['MD-1111-2222-3333'])
+        journal.queued_promo(body, time.monotonic(), 1.5)
+        box.enqueue([body])
+        with self.assertLogs('halyava', 'INFO') as captured:
+            await self.start_worker()
+            async with asyncio.timeout(1):
+                while self.store.pending():
+                    await asyncio.sleep(.01)
+        self.assertEqual(self.bot.api.await_args_list[0].kwargs['chat_id'], uid)
+        self.assertEqual(self.bot.api.await_count, 7)
+        self.assertEqual(sum('owner=True' in line for line in captured.output), 1)
+        self.assertNotIn(str(uid), str(captured.output))
+        self.assertNotIn('MD-1111', str(captured.output))

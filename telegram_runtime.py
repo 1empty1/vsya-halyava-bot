@@ -44,6 +44,29 @@ class MeteredConnection(ConnectionTcpFull):
 
 class TimedTelegramClient(TelegramClient):
     """Measure actual sends without changing Telegram retry/deduplication semantics."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Telethon 1.46 dispatches incoming MTProto envelopes through this
+        # instance method before its updates queue. Never replace the queue or
+        # handle messages here. Recovery via getDifference has no such stamp.
+        sender = getattr(self, '_sender', None)
+        original = getattr(sender, '_handle_update', None)
+        if original is None:
+            return
+
+        async def timed(envelope):
+            try:
+                ingress = (time.monotonic(), time.time(), envelope.msg_id / (1 << 32))
+                for update in getattr(envelope.obj, 'updates', ()) or (getattr(envelope.obj, 'update', None),):
+                    message = getattr(update, 'message', None)
+                    if hasattr(message, 'peer_id'):
+                        message._scanner_ingress = ingress
+            except Exception:
+                pass  # Timing must never affect delivery.
+            return await original(envelope)
+
+        sender._handle_update = timed
+
     async def send_message(self, *args, **kwargs):
         started = time.monotonic()
         logger = logging.getLogger('scanner.telegram.timing')
@@ -106,6 +129,7 @@ class ChatResolver:
     """Reuse chat entities; retry lookup failures without discarding the event."""
     def __init__(self, retry_delay=10, timeout=12):
         self.cache = {}
+        self.probe = None
         self.locks = {}
         self.slots = asyncio.Semaphore(2)
         self.retry_delay = retry_delay

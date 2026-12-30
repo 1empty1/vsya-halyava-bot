@@ -23,6 +23,7 @@ class Journal:
         self.app = app
         self.events = deque(maxlen=400)
         self.incoming = OrderedDict()
+        self.promo_timings = OrderedDict()
         self.last_alert = 0
         self.dirty = False
         self.alert_task = None
@@ -45,6 +46,17 @@ class Journal:
             self.incoming[origin] = (start, age)
             if len(self.incoming) > 1000:
                 self.incoming.popitem(last=False)
+
+    def queued_promo(self, body, start, age):
+        # An edit can arrive while the previous version is in flight. Keep the
+        # clock for each outgoing version without storing its text or code.
+        if age is not None:
+            self.promo_timings[hash(body)] = (start, age)
+            if len(self.promo_timings) > 400:
+                self.promo_timings.popitem(last=False)
+
+    def promo_timing(self, body):
+        return self.promo_timings.get(hash(body))
 
     def photo(self, username, chat, mid, n, queued, start, sending, published, recovery, error=None):
         source = username or 'c/' + str(chat).removeprefix('-100')
@@ -76,7 +88,7 @@ class Journal:
             event = dict(at=int(time.time()), site=site, source=source, kind=kind, links=links,
                          detail=detail, audience=audience, status=status, stages={})
             stages = event['stages']
-            received, age = self.incoming.get(original, (None, None))
+            received, age = self.promo_timing(body) or self.incoming.get(original, (None, None))
             if recovery:
                 event['detail'] = 'Восстановление · ' + detail
                 received = age = None

@@ -2,6 +2,8 @@
 import asyncio
 import json
 import logging
+import time
+from contextvars import ContextVar
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +89,7 @@ class Traffic:
 
 
 traffic = Traffic()
+delivery_http = ContextVar('delivery_http', default=None)
 
 
 def trace():
@@ -105,6 +108,24 @@ def trace():
     async def body(session, ctx, params):
         traffic.add(hosts.get(params.url.host, 'HTTP'), len(params.chunk))
 
+    async def connecting(session, ctx, params):
+        timing = delivery_http.get()
+        if timing is not None:
+            timing['start'] = time.monotonic()
+
+    async def connected(session, ctx, params):
+        timing = delivery_http.get()
+        if timing is not None and 'start' in timing:
+            timing['connect_ms'] = round((time.monotonic()-timing['start'])*1000)
+
+    async def reused(session, ctx, params):
+        timing = delivery_http.get()
+        if timing is not None:
+            timing['connect_ms'] = 0
+
     config.on_request_headers_sent.append(headers)
     config.on_request_chunk_sent.append(body)
+    config.on_connection_create_start.append(connecting)
+    config.on_connection_create_end.append(connected)
+    config.on_connection_reuseconn.append(reused)
     return config

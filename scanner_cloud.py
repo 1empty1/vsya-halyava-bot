@@ -1446,6 +1446,17 @@ async def start_scanners(msg_queue, runtime=None):
                     timing_log.info('DETECT raffle chat=%s post=%s elapsed=%.3fs',
                                     event.chat_id, post_id, time.monotonic() - received_at)
             md_matches = [m.group().upper() for m in PROMO_PATTERN.finditer(text)]
+            if via == 'push' and chat_resolver.probe and getattr(chat, 'broadcast', False):
+                chat_resolver.probe.push(event.message, received_at, bool(md_matches))
+            if md_matches and via == 'push':
+                ingress = getattr(event.message, '_scanner_ingress', None)
+                if ingress and getattr(event.message, 'date', None):
+                    entered, wall, envelope = ingress
+                    stamp = getattr(event.message, 'edit_date', None) or event.message.date
+                    logging.getLogger('promo.timing').info(
+                        'TG ingress source=%s post=%s envelope_age=%.3fs transit=%.3fs dispatch=%.3fs',
+                        chat_username or chat_id, post_id, envelope-stamp.timestamp(),
+                        wall-envelope, received_at-entered)
             if via != 'dialogs' and is_jabka_source(chat_username, event.chat_id):
                 other_codes = [c for c in extract_promo_codes(text) if not c.startswith('MD-')]
             else:
@@ -1553,6 +1564,8 @@ async def start_scanners(msg_queue, runtime=None):
                                 if any(decrypted_codes.get(c,c)!=c for c in batch):
                                     note = (note + '\n🔓 Код расшифрован автоматически').strip()
                                 tg_msg = feed.magic_post('TELEGRAM', display_name, origin, blocks, note, site=site)
+                                if journal and site == 'MagicDrop':
+                                    journal.queued_promo(tg_msg, received_at, age)
                                 outbox.enqueue([tg_msg])
                                 logging.getLogger('promo.timing').info(
                                     'TG promo queued post=%s elapsed=%.3fs source=%s via=%s site=%s',
@@ -1668,6 +1681,15 @@ async def start_scanners(msg_queue, runtime=None):
 
     if runtime is not None and os.getenv('TG_RECENT_DIALOGS', '1') != '0':
         dialogs = RecentDialogs(tg_client, msg_queue.status, ocr_source_enabled, dialog_promo, tg_handler)
+        mode = os.getenv('TG_PROMO_PEERS', 'auto')
+        if mode in ('auto', 'shadow') and journal and controls:
+            from promo_peers import PeerProbe, candidates
+
+            def load_peers():
+                return candidates(runtime['scanner_store'].db, chat_resolver.cache, source_keys(),
+                                  controls.paused_telegram, journal.events, normalize_telegram_channel)
+
+            dialogs.probe = chat_resolver.probe = PeerProbe(load_peers, dialogs.stats, shadow_only=mode=='shadow')
         tasks.append(asyncio.create_task(dialogs.run(), name='telegram-recent-dialogs'))
     tasks.append(asyncio.create_task(monitor_loop(), name='scanner-loop-monitor'))
     tasks.append(asyncio.create_task(priority_history(

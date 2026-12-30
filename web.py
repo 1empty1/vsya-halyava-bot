@@ -13,7 +13,7 @@ import aiohttp
 import psycopg2
 from aiohttp import web
 from incremental import PostgresRows, RowCheckpoint as Checkpoints
-from bandwidth import traffic, trace
+from bandwidth import delivery_http, traffic, trace
 from bot import Bot, Store, APIError
 log = logging.getLogger('halyava')
 
@@ -216,6 +216,7 @@ async def deliver(app):
     # One dispatcher reserves each recipient until the request finishes. MagicDrop
     # can start during ordinary sends, without two workers picking the same row.
     bot, store = app['bot'], app['store']
+    journal = app.get('panel_journal')
     active = {}
     starts = deque()
     next_regular = next_copy = blocked = 0.0
@@ -233,8 +234,20 @@ async def deliver(app):
             started = time.monotonic()
             queued = time.time() - row['queued_at'] if row['queued_at'] else None
             try:
-                await bot.send_delivery(row)
+                timing = journal.promo_timing(row['body']) if magic and row['body'] and journal else None
+                http = {}
+                token = delivery_http.set(http if timing else None)
+                try:
+                    await bot.send_delivery(row)
+                finally:
+                    delivery_http.reset(token)
+                confirmed = time.monotonic()
                 store.finish(row['id'], 'sent')
+                if timing:
+                    owner = bool(bot.admin and row['user_id'] in bot.admin.owners)
+                    log.info('TG promo DM post=%s owner=%s elapsed=%.3fs connect_ms=%s api_ms=%.0f',
+                             row['message_id'], owner, confirmed-timing[0]+timing[1],
+                             http.get('connect_ms', 'unknown'), (confirmed-started)*1000)
                 if queued is not None:
                     log.info('[DM] post=%s queue_ms=%.0f api_ms=%.0f retries=%s route=%s',
                              row['message_id'], queued * 1000, (time.monotonic()-started)*1000,
@@ -275,7 +288,16 @@ async def deliver(app):
                     delay = ready - now
                 elif len(active) < MAX_IN_FLIGHT:
                     regular_busy = any(not magic for _, magic in active.values())
-                    for row in store.pending(prioritize_magic=True):
+                    pending = store.pending(prioritize_magic=True)
+                    if bot.admin and journal and len(pending) > MAX_IN_FLIGHT-len(active):
+                        # Move an owner's entire MagicDrop queue together to preserve FIFO.
+                        priority = {r['user_id'] for r in pending if r['user_id'] in bot.admin.owners
+                                    and r['categories'] == '["magicdrop"]' and r['body']
+                                    and journal.promo_timing(r['body'])}
+                        if priority:
+                            pending.sort(key=lambda r: not (r['user_id'] in priority
+                                         and r['categories'] == '["magicdrop"]'))
+                    for row in pending:
                         uid = row['user_id']
                         if uid in active:
                             continue
