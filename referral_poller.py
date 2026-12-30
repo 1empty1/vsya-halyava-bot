@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 import scanner_stats
+from deadline_alerts import with_leader
 
 log = logging.getLogger("scanner.referral")
 
@@ -173,7 +174,8 @@ class ReferralPoller:
         self.concurrency = max(2, int(os.getenv("REFERRAL_POLL_CONCURRENCY", "10")))
         self.timeout = aiohttp.ClientTimeout(total=max(5, int(os.getenv("REFERRAL_HTTP_TIMEOUT", "12"))))
         self.sitemap_url = os.getenv("UPGRADER_SITEMAP_URL", "https://raffles.upgrader.vip/sitemap.xml")
-        self.sitemap_interval = max(300, int(os.getenv("REFERRAL_SITEMAP_INTERVAL", "900")))
+        self.deadlines = None
+        self.sitemap_interval = max(300, int(os.getenv("REFERRAL_SITEMAP_INTERVAL", "300")))
         self._last_sitemap_refresh = float("-inf")
         self._publish_lock = asyncio.Lock()
         self._initialized = False
@@ -378,6 +380,7 @@ class ReferralPoller:
                 response.raise_for_status()
                 body = await response.read()
             targets = await asyncio.to_thread(self._store_sitemap, body)
+            self.report['upgrader'].update(sitemap_at=int(time.time()), sitemap_urls=len(targets))
             log.info("Upgrader sitemap refreshed urls=%s profiles=%s raffles=%s", len(targets),
                      sum(t.kind == "profile" for t in targets), sum(t.kind == "raffle" for t in targets))
             return len(targets)
@@ -435,6 +438,7 @@ class ReferralPoller:
             if target.site == "upgrader":
                 payload = await self._request_json(session, f"https://raffles.upgrader.vip/api/raffles/{target.code}")
                 item = (payload or {}).get("raffle") or payload
+                item = with_leader(item, payload)
                 return target, [(target.slug or (item.get("host") or {}).get("page"), item)], False, None
             if target.kind == 'wheel':
                 payload = await self._request_json(session, f'{CASER_API_BASE}/api/w/{target.slug}/state')
@@ -449,14 +453,16 @@ class ReferralPoller:
                         (self._is_active(item) and not self._item_code(item)) or
                         any(item.get(k) is not None and not isinstance(item[k], dict) for k in ('skin', 'prize'))):
                     raise ValueError('Invalid Caser wheel raffle')
+                if item and payload.get('entries_total') is not None:
+                    item = dict(item, participants=payload['entries_total'])
                 return target, ([(target.slug, item)] if item else []), True, None
             if target.kind == "profile":
                 payload = await self._request_json(session, f"{CASER_API_BASE}/api/w/{target.slug}/draws")
                 item = (payload or {}).get("current")
                 return target, ([(target.slug, item)] if isinstance(item, dict) else []), True, None
             payload = await self._request_json(session, f"{CASER_API_BASE}/api/w/{target.slug}/draws/{target.code}")
-            item = (payload or {}).get("current") or payload
-            return target, [(target.slug, item)], False, None
+            item = payload.get("draw") or payload.get("current") or payload
+            return target, [(target.slug, with_leader(item, payload))], False, None
         except Exception as exc:
             return target, [], False, exc
 
@@ -675,6 +681,32 @@ class ReferralPoller:
                 log.warning("raffle delivery failed site=%s code=%s: %s", event["site"], event["code"], exc)
         return published
 
+    async def _deadlines(self, session, results, checked):
+        if not self.deadlines:
+            return
+
+        async def detail(site, slug, code):
+            url = (f'https://raffles.upgrader.vip/api/raffles/{code}' if site == 'upgrader' else
+                   f'{CASER_API_BASE}/api/w/{slug}/draws/{code}')
+            data = await self._request_json(session, url)
+            return with_leader(data.get('raffle') or data.get('draw') or data.get('current') or {}, data)
+
+        for row, (target, items, _, error) in results:
+            if error:
+                continue
+            for slug, item in items:
+                if not self._is_active(item):
+                    continue
+                key = (slug if target.site == 'caser' else None, target.kind == 'wheel', self._item_code(item))
+                if key in checked:
+                    continue
+                checked.add(key)
+                try:
+                    await self.deadlines.check(target, slug, item, bool(row[7]), detail)
+                except Exception as exc:
+                    self.deadlines.stats['errors'] += 1
+                    log.warning('Deadline check failed site=%s reason=%s', target.site, self.error_label(exc))
+
     async def _poll_upgrader(self):
         started = time.monotonic()
         report = self.report['upgrader']
@@ -690,6 +722,7 @@ class ReferralPoller:
             # A profile contains active and recent finished draws. Reuse only
             # explicit code matches from this pass. Unlisted codes are fetched.
             known = {}
+            checked = set()
             for row in rows:
                 code = row[6]
                 if row[2] == 'raffle' and code in known:
@@ -707,6 +740,7 @@ class ReferralPoller:
                             known[key] = (slug, item)
                 # Save and deliver as results arrive, even if a later URL has
                 # to wait for Retry-After. Never hide a failed target.
+                await self._deadlines(session, [(row, result)], checked)
                 events = await asyncio.to_thread(self._process_results, [(row, result)])
                 report['published'] += await self._deliver_events(events)
                 report['checked'] += 1
@@ -752,11 +786,12 @@ class ReferralPoller:
                     self.report['checked'] += 1
 
             await asyncio.gather(*(worker() for _ in range(min(self.concurrency, len(rows)))))
-        fetched_at = time.monotonic()
-        # An owner may pause a wheel while a long batch is in flight.
-        with closing(self._connect()) as db:
-            paused = {r[0] for r in db.execute("SELECT id FROM referral_targets WHERE enabled=0")}
-        results = [(row, result) for row, result in results if row[0] not in paused]
+            fetched_at = time.monotonic()
+            # Prefer the already fetched detail page over an extra ranking request.
+            with closing(self._connect()) as db:
+                paused = {r[0] for r in db.execute("SELECT id FROM referral_targets WHERE enabled=0")}
+            results = [(row, result) for row, result in results if row[0] not in paused]
+            await self._deadlines(session, sorted(results, key=lambda pair: pair[0][2] != 'raffle'), set())
         events = await asyncio.to_thread(self._process_results, results)
         processed_at = time.monotonic()
         wheels = [result for _, result in results if result[0].kind == 'wheel']

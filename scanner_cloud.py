@@ -1310,6 +1310,22 @@ async def start_scanners(msg_queue, runtime=None):
             runtime['persist_event'].set()
         return added
 
+    if runtime is not None and controls:
+        from deadline_alerts import DeadlineWatch
+
+        def enqueue_deadline(key, body, end):
+            bot = runtime['bot']
+            if not bot.admin or bot.store.harry_free_id not in bot.admin.owners:
+                return False
+            if not bot.store.enqueue_deadline(key, body, end):
+                return False
+            bot.delivery_ready.set()
+            runtime['persist_event'].set()
+            return True
+
+        referral_poller.deadlines = DeadlineWatch(runtime['scanner_store'].db, controls,
+                                                   enqueue_deadline, referral_poller.report)
+
     referral_poller.group_enabled = group_enabled
     referral_poller.personal_enqueue = personal_enqueue
 

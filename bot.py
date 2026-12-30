@@ -84,6 +84,8 @@ class Store:
         ''')
 
         delivery_columns = {r[1] for r in self.db.execute('PRAGMA table_info(deliveries)')}
+        self.db.execute("""CREATE TABLE IF NOT EXISTS deadline_expiry(
+            delivery_id INTEGER PRIMARY KEY, expires_at REAL NOT NULL)""")
         if 'variants' not in delivery_columns:
             self.db.execute('ALTER TABLE deliveries ADD COLUMN variants TEXT')
         if 'queued_at' not in delivery_columns:
@@ -164,6 +166,23 @@ class Store:
         rules = {routing.rule_for(key, text) for key in categories if key in CATEGORIES}
         return self._queue(chat_id, message_id, rules, variants=variants)
 
+    def enqueue_deadline(self, event_key, body, expires_at):
+        """Private owner channel, independent of all ordinary subscription rules."""
+        uid = self.harry_free_id
+        if not uid or expires_at <= time.time():
+            return False
+        chat_id, message_id = self.generated_ids(event_key)
+        with self.db:
+            if not self.db.execute('SELECT 1 FROM users WHERE id=? AND active=1 AND banned=0', (uid,)).fetchone():
+                return False
+            if not self.db.execute('INSERT OR IGNORE INTO posts VALUES(?,?)', (chat_id, message_id)).rowcount:
+                return True
+            delivery = self.db.execute("""INSERT INTO deliveries(user_id,chat_id,message_id,categories,body,queued_at)
+                                         VALUES(?,?,?,'["deadline"]',?,?)""",
+                                       (uid, chat_id, message_id, body, time.time()))
+            self.db.execute('INSERT INTO deadline_expiry VALUES(?,?)', (delivery.lastrowid, expires_at))
+        return True
+
     def enqueue_generated(self, event_key, body, categories, *, harry_deposit=False, harry_rule=None):
         if not body or not categories:
             return 0
@@ -228,6 +247,13 @@ class Store:
                                (uid,)).fetchone():
             return set()
         keys = set(json.loads(row['categories']))
+        if keys == {'deadline'}:
+            settings = json.loads(self.get('panel:settings', '{}')).get('deadlines', {})
+            unexpired = self.db.execute('SELECT 1 FROM deadline_expiry WHERE delivery_id=? AND expires_at>?',
+                                        (row['id'], time.time())).fetchone()
+            if uid == self.harry_free_id and unexpired and settings.get('enabled', True):
+                return keys
+            return set()
         prefs = self.preferences(uid)
         if 'harrydropper' in keys:
             # Legacy unverified rows must never fan out, even after editing the new rules.

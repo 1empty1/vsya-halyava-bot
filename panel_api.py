@@ -15,6 +15,7 @@ from aiohttp import web
 from admin import channel_exists, normalize_channel
 from bandwidth import traffic
 from bot import CATEGORIES
+import deadline_alerts
 import monitor_panel
 import delivery_rules
 from panel_controls import GROUPS, INTERVALS, OPTIONS, checked_sites, group_on, save_sites
@@ -161,7 +162,7 @@ def snapshot(app, uid):
     times = sum(durations, [])
     queue = [dict(id=row['id'], state=row['state'], attempts=row['attempts'], at=row['queued_at'],
                   categories=[delivery_rules.category(k) for k in json.loads(row['categories'])
-                              if k in delivery_rules.RULES or k in CATEGORIES],
+                              if k in delivery_rules.RULES or k in CATEGORIES or k=='deadline'],
                   retry=row['state']=='failed' and store.still_wanted(row))
              for row in store.db.execute("""SELECT * FROM deliveries WHERE state IN ('pending','failed')
                                            ORDER BY id DESC LIMIT 80""")]
@@ -176,6 +177,7 @@ def snapshot(app, uid):
                 queue=queue, totals=totals, jobs=jobs, traffic=traffic.report(),
                 groups={k: group_on(store, k) for k in GROUPS}, settings=controls.settings,
                 recipient=store.harry_free_id,
+                deadlines=controls.settings.get('deadlines', deadline_alerts.DEFAULTS),
                 routes={k: delivery_rules.audience(store, k) for k in delivery_rules.RULES},
                 legacy_owner=[k for k in delivery_rules.OWNER_ONLY if delivery_rules.legacy_owner(store, k)],
                 audit=json.loads(store.get('panel:audit', '[]')))
@@ -235,6 +237,14 @@ def mutate(app, uid, data):
         require(store.is_banned(item) != val)
         store.set_banned(item, val)
         result = label + (' · заблокирован' if val else ' · разблокирован')
+    elif act == 'deadlines':
+        require(item == 'owner' and uid == store.harry_free_id and uid in bot.admin.owners,
+                'Настройка доступна только владельцу рассылки.')
+        require(deadline_alerts.valid(val), 'Проверь значения фильтров.')
+        require(data.get('previous') == controls.settings.get('deadlines', deadline_alerts.DEFAULTS))
+        controls.save('deadlines', val)
+        result = ('Выгодные розыгрыши · только владельцу · от ' + str(val['minimum']) +
+                  ' ₽ · за ' + str(val['minutes']) + ' мин' if val['enabled'] else 'Напоминания выключены')
     elif act == 'route':
         result = delivery_rules.save(store, item, val, data.get('previous'))
     elif act == 'group':

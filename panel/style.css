@@ -779,6 +779,17 @@ header {
 }
 .listing + .listing,
 .line + .line,
+.limitField {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.limitField input {
+  width: 102px;
+  text-align: right;
+  padding: 8px;
+}
 .setting + .setting {
   border-top: 1px solid var(--line);
 }

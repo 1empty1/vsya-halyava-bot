@@ -125,7 +125,7 @@ const setting = (title, desc, control) =>
   control +
   '</div>'
 const toggle = (a, on, title) =>
-  '<button class="switch" role="switch" aria-label="' +
+  '<button type="button" class="switch" role="switch" aria-label="' +
   esc(title) +
   '" aria-checked="' +
   !!on +
@@ -717,13 +717,38 @@ function ruleDirectory() {
     '</div>'
   )
 }
+function deadlineSettings() {
+  const d = D.deadlines
+  const flag = (key, title, hint = '') =>
+    setting(title, hint, toggle('deadlineFlag:' + key, d[key], title))
+  const field = (key, title, unit, max, min = 1) =>
+    setting(title, '', '<label class="limitField"><input type="number" inputmode="numeric" required min="' +
+      min + '" max="' + max + '" step="1" aria-label="' + title + '" name="' + key + '" value="' +
+      d[key] + '">' + unit + '</label>')
+  popup('Выгодные розыгрыши',
+    '<form id="deadlines">' +
+    flag('enabled', 'Личные напоминания', 'Только владельцу. Один раз на розыгрыш, без повторов при продлении.') +
+    field('minimum', 'Призовой фонд от', '₽', 100000000, 0) +
+    field('minutes', 'До окончания', 'мин', 180) +
+    flag('hidden', 'Скрытые таймеры', 'Учитывать первый срок. Старые продления пропускать.') +
+    section('Сайты') + flag('upgrader', 'Upgrader') + flag('caser', 'Caser') +
+    section('Пределы от суммы всех призов') +
+    flag('auction', 'Аукцион') + field('auction_pct', 'Ставка лидера до', '%', 1000) +
+    flag('tickets', 'Билеты') + flag('random', 'Рулетка с билетами') +
+    field('tickets_pct', 'Стоимость всех билетов до', '%', 1000) +
+    flag('wheel', 'Колесо с равными шансами') +
+    field('wheel_pct', 'Участники × мин. депозит до', '%', 1000) +
+    '<div class="btns"><button class="primary" type="submit">Сохранить</button>' +
+    button('close', 'Отмена') + '</div></form>')
+}
+
 function delivery() {
   const count = (D.totals.pending || 0) + (D.totals.failed || 0)
   const rows = D.queue.map((q, k) =>
     listing(
       'retry:' + k,
       ico('Send', q.state === 'failed' ? 'bad' : ''),
-      '№' + q.id + ' · ' + q.categories.map((n) => esc(D.categories[n])).join(', '),
+      '№' + q.id + ' · ' + q.categories.map((n) => n === 'deadline' ? 'Выгодный розыгрыш' : esc(D.categories[n])).join(', '),
       stamp(q.at) + ' · повторов ' + q.attempts,
       badge(q.state === 'failed' ? 'Отказ' : 'Ожидание', q.state === 'failed' ? 'bad' : 'vio'),
     ),
@@ -744,7 +769,9 @@ function delivery() {
               ' с отказом. Показаны последние 80 записей.',
           ) + card(rows.join('') || empty('Очередь личных сообщений пуста')),
         )
-      : ruleDirectory())
+      : stack(card(listing('deadlines', ico('TrendingUp'), 'Выгодные розыгрыши',
+          D.deadlines.enabled ? 'Только мне · от ' + D.deadlines.minimum.toLocaleString('ru-RU') +
+            ' ₽ · за ' + D.deadlines.minutes + ' мин' : 'Напоминания выключены')) + ruleDirectory()))
   )
 }
 function caseRows() {
@@ -1079,6 +1106,9 @@ function handle(a, restore = false, edits) {
         el.setAttribute('aria-pressed', j === k)
       })
       return
+    case 'deadlineFlag':
+      return panel.querySelector('[data-a="' + a + '"]').setAttribute('aria-checked',
+        panel.querySelector('[data-a="' + a + '"]').getAttribute('aria-checked') !== 'true')
     case 'audience': {
       routeDraft[arg] = !routeDraft[arg]
       panel.querySelector('[data-a="audience:' + arg + '"]').setAttribute('aria-checked', routeDraft[arg])
@@ -1091,6 +1121,8 @@ function handle(a, restore = false, edits) {
   }
   startDialog(a)
   switch (cmd) {
+    case 'deadlines':
+      return deadlineSettings()
     case 'more':
       return popup(
         'Ещё',
@@ -1378,6 +1410,13 @@ document.addEventListener('change', (e) => {
 document.addEventListener('submit', (e) => {
   e.preventDefault()
   if (busy) return
+  if (e.target.id === 'deadlines') {
+    const value = {}
+    for (const [key, v] of new FormData(e.target)) value[key] = Number(v)
+    for (const el of e.target.querySelectorAll('[role="switch"]'))
+      value[el.dataset.a.split(':')[1]] = el.getAttribute('aria-checked') === 'true'
+    return sync({action: 'deadlines', id: 'owner', value, previous: D.deadlines})
+  }
   if (e.target.id === 'newch') return newChannel()
   const name = norm($('#slug').value)
     .replace(/^raffles\.caser\.(new|gg|one)\//, '')
