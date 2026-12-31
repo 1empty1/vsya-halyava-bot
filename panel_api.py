@@ -314,7 +314,8 @@ def register(app):
         headers = dict(NO_STORE)
         headers['Content-Security-Policy'] = ("default-src 'none'; script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; "
-            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org")
+            "img-src 'self' data: https://raffles.caser.new/skin/ https://raffles.upgrader.vip/skin/; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org")
         return web.FileResponse(ROOT/'panel'/name, headers=headers)
 
     async def api(request):
@@ -345,6 +346,15 @@ def register(app):
         response.enable_compression()
         return response
 
+    async def draws(request):
+        authenticate(request.headers.get('X-Telegram-Init-Data', ''), app['bot'])
+        if not app.get('panel_draws'):
+            raise web.HTTPServiceUnavailable()
+        response = web.json_response(app['panel_draws'].snapshot(app['panel_controls']), headers=NO_STORE)
+        response.enable_compression()
+        return response
+
+    app.router.add_get('/panel/draws', draws)
     app.router.add_get('/panel/', asset)
     app.router.add_get(r'/panel/{file:app\.js|style\.css|icons\.js}', asset)
     app.router.add_get('/panel/api', api)

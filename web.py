@@ -389,7 +389,11 @@ def make_app():
         from panel_api import panel_url
         available = bool(panel_url() and request.app.get('scanner_store')
                          and request.app.get('panel_controls') and request.app['panel_controls'].defaults)
-        return web.json_response({**request.app.get('scanner_status', {'enabled': False}),
+        counts = {}
+        if available and request.app.get('panel_draws'):
+            snapshot = request.app['panel_draws'].snapshot(request.app['panel_controls'])
+            counts = {site: sum(r['site'] == site for r in snapshot['rows']) for site in snapshot['sites']}
+        return web.json_response({**request.app.get('scanner_status', {'enabled': False}), 'panel_draw_counts': counts,
                                   'traffic': traffic.report(), 'panel_ready': available})
     app.router.add_get('/scanner-status', scanner_status)
     async def channels_audit(request):

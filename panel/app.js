@@ -16,6 +16,7 @@ const nav = [
   ['Рассылка', 'Send'],
   ['Люди', 'Users'],
   ['Система', 'Settings2'],
+  ['Розыгрыши', 'Gift'],
 ]
 const brands = {
   Telegram: [
@@ -107,6 +108,8 @@ const select = (id, list, v) =>
   '" aria-label="' +
   ({
     brand: 'Фильтр по сайту',
+    drawKind: 'Тип розыгрыша',
+    drawSort: 'Порядок розыгрышей',
     source: 'Платформа',
     kind: 'Тип источника',
     delay: 'Интервал',
@@ -134,6 +137,10 @@ const toggle = (a, on, title) =>
   '"></button>'
 const platforms = ['Telegram', 'Twitch', 'YouTube', 'Kick', 'VK']
 const state = {
+  drawSite: 0,
+  drawKind: 'Все типы',
+  drawSort: 'Скоро конец',
+  drawQuery: '',
   day: -1,
   page: 0,
   period: 0,
@@ -157,6 +164,7 @@ function page(k) {
   $('#note').classList.remove('show')
   state.page = k
   render()
+  if (k === 6) loadDraws()
   window.scrollTo(0, 0)
 }
 const card = (t) => '<div class="card">' + t + '</div>',
@@ -372,6 +380,109 @@ async function sync(change) {
     document.body.classList.remove('busy')
   }
 }
+const drawSites = { caser: 'Caser', upgrader: 'Upgrader' }
+const drawKinds = { wheel: 'Колесо', tickets: 'Билеты', auction: 'Аукцион', random: 'Рулетка', cs2: 'CS2' }
+const rubles = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 })
+const drawDate = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit',
+})
+let draws, drawBusy = false, drawError = ''
+function drawTabs() {
+  return tabs(['Все', ...Object.values(drawSites)].map((label, k) => {
+    const n = draws?.rows.filter(r => !k || drawSites[r.site] === label).length
+    return label + ' <span>' + (n ?? '·') + '</span>'
+  }), 'drawSite', state.drawSite)
+}
+function drawsPage() {
+  return '<div class="drawToolbar">' +
+    '<div id="drawTabs">' + drawTabs() + '</div>' +
+    '<div class="drawFilters">' + input('drawQuery', 'Приз, автор или ссылка', state.drawQuery) +
+    select('drawKind', ['Все типы', ...Object.values(drawKinds), 'Без депозита'], state.drawKind) +
+    select('drawSort', ['Скоро конец', 'Дороже', 'Меньше людей', 'По автору'], state.drawSort) +
+    '</div></div><div id="drawList">' + drawRows() + '</div>'
+}
+function drawRow(r) {
+  const money = n => rubles.format(n) + ' ₽'
+  const ticket = ['tickets', 'random', 'cs2'].includes(r.kind) && r.ticket
+  const cost = r.free ? 'Без депозита' : ticket ? money(r.ticket) + ' за билет' :
+    r.minimum ? 'от ' + money(r.minimum) : ''
+  const time = r.end ? drawDate.format(r.end * 1000) : 'Без срока'
+  const mode = r.hidden ? 'Скрытый срок' : r.manual ? (r.end ? 'Дедлайн' : 'Вручную') : 'Таймер'
+  const pic = r.image ? '<img loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="" src="' +
+    new URL(r.url).origin + r.image + '">' : ''
+  return '<a class="drawEntry" target="_blank" rel="noopener noreferrer" href="' + esc(r.url) + '">' +
+    '<span class="drawArt">' + i('Gift') + pic + '</span>' +
+    '<span class="drawTitle"><b>' + esc(r.title) + (r.count > 1 ? ' × ' + r.count : '') + '</b>' +
+    '<small><span class="' + r.site + '">' + drawSites[r.site] + '</span> · ' + esc(r.author) + '</small></span>' +
+    '<span class="drawPrice">' + (r.price == null ? '—' : money(r.price)) + '</span>' +
+    '<span class="drawType">' + esc(drawKinds[r.kind] || 'Розыгрыш') +
+    (cost ? '<small>' + cost + '</small>' : '') + '</span>' +
+    '<span class="drawUsers" title="Участники">' + i('Users') + (r.people ?? '—') + '</span>' +
+    '<span class="drawTime' + (r.end && r.end - draws.now <= 1800 ? ' soon' : '') + '">' +
+    time + '<small>' + mode + '</small></span>' + i('ArrowUpRight') + '</a>'
+}
+function drawRows() {
+  if (drawError) return empty(drawError, button('refresh', 'Повторить', 'soft'))
+  if (!draws) return empty('Получаю список…')
+  const site = Object.keys(drawSites)[state.drawSite - 1]
+  const notices = []
+  for (const [key, s] of Object.entries(draws.sites)) {
+    if (site && site !== key) continue
+    const note = s.paused ? 'проверки на паузе' : s.failed || s.partial || s.stale ? 'данные неполные' :
+      !s.at ? 'идёт первая проверка' : ''
+    if (note) notices.push(drawSites[key] + ' — ' + note)
+  }
+  const rows = draws.rows.filter(r => (!site || r.site === site) &&
+    (state.drawKind === 'Все типы' || (state.drawKind === 'Без депозита' ? r.free : drawKinds[r.kind] === state.drawKind)) &&
+    qmatch([r.title, r.code, r.author, r.slug, r.url], state.drawQuery))
+  const byTime = (a, b) => (a.end ?? Infinity) - (b.end ?? Infinity)
+  const order = {
+    'Дороже': (a, b) => (b.price ?? -1) - (a.price ?? -1),
+    'Меньше людей': (a, b) => (a.people ?? Infinity) - (b.people ?? Infinity),
+    'По автору': (a, b) => a.author.localeCompare(b.author, 'ru'),
+  }[state.drawSort]
+  rows.sort((a, b) => order?.(a, b) || byTime(a, b) || a.url.localeCompare(b.url))
+  return (notices.length ? banner(notices.join(' · ')) : '') +
+    '<div class="drawCaption"><span>Активные · ' + rows.length + '</span><span>Сроки по Москве</span></div>' +
+    (rows.length ? card(rows.map(drawRow).join('')) :
+      empty(state.drawQuery || state.drawKind !== 'Все типы' ? 'По фильтрам ничего нет' :
+        notices.length ? 'Пока нет данных' : 'Активных розыгрышей нет'))
+}
+function paintDraws() {
+  if (!$('#drawList')) return
+  $('#drawTabs').innerHTML = drawTabs()
+  $('#drawList').innerHTML = drawRows()
+  const label = draws ? clock(draws.now) + ' МСК' : '—'
+  $('.update').textContent = label
+  $('.foot span').textContent = 'Обновлено в ' + label
+}
+async function loadDraws() {
+  if (drawBusy || !D || state.page !== 6) return
+  drawBusy = true
+  try {
+    const response = await fetch('draws', {
+      cache: 'no-store', signal: AbortSignal.timeout(15000), headers: { 'X-Telegram-Init-Data': initData || '' },
+    })
+    if ([401, 403].includes(response.status)) {
+      draws = null
+      drawError = 'Открой панель заново через /admin'
+    } else if (response.ok) {
+      draws = await response.json()
+      drawError = ''
+    } else throw Error()
+  } catch {
+    drawError = 'Не удалось обновить розыгрыши'
+  } finally {
+    drawBusy = false
+    paintDraws()
+  }
+}
+setInterval(() => { if (!document.hidden) loadDraws() }, 45000)
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadDraws() })
+document.addEventListener('error', e => {
+  if (e.target.matches?.('.drawArt img')) e.target.remove()
+}, true)
+
 function problems() {
   const s = D.status,
     rows = []
@@ -1047,7 +1158,13 @@ function handle(a, restore = false, edits) {
   if (busy) return
   const [cmd, arg] = a.split(':'),
     k = Number(arg)
-  if (cmd === 'refresh') return sync()
+  if (cmd === 'refresh') {
+    if (D && state.page === 6) {
+      panel.close()
+      return loadDraws()
+    }
+    return sync()
+  }
   if (!D) return
   const c = D.sources[k],
     p = D.profiles[k],
@@ -1068,6 +1185,9 @@ function handle(a, restore = false, edits) {
       return
     case 'page':
       return page(k)
+    case 'drawSite':
+      state.drawSite = k
+      return paintDraws()
     case 'filter':
     case 'userfilter':
     case 'sendtab':
@@ -1126,7 +1246,8 @@ function handle(a, restore = false, edits) {
     case 'more':
       return popup(
         'Ещё',
-        listing('page:4', ico('Users'), 'Люди', 'Подписки и блокировки') +
+        listing('page:2', ico('Globe2'), 'Сайты', 'Настройки проверок') +
+          listing('page:4', ico('Users'), 'Люди', 'Подписки и блокировки') +
           listing('page:5', ico('Settings2'), 'Система', 'OCR, уведомления и журнал') +
           listing('refresh', ico('RefreshCw'), 'Обновить', 'Получить свежие данные'),
       )
@@ -1366,6 +1487,14 @@ panel.addEventListener('cancel', (e) => {
   }
 })
 document.addEventListener('click', (e) => {
+  const draw = e.target.closest('a.drawEntry')
+  if (draw && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+      (native?.postEvent || window.external?.notify || window.parent !== window) &&
+      parseFloat(new URLSearchParams(location.hash.slice(1)).get('tgWebAppVersion')) >= 6.1) {
+    notifyTelegram('web_app_open_link', { url: draw.href })
+    e.preventDefault()
+    return
+  }
   const b = e.target.closest('[data-a]')
   if (b) handle(b.dataset.a)
 })
@@ -1382,6 +1511,7 @@ document.addEventListener('input', (e) => {
       peoplesearch: ['ulist', userResults],
       query: ['results', results],
       caseq: ['caselist', caseRows],
+      drawQuery: ['drawList', drawRows],
     }[id]
   if (pair) {
     state[id] = e.target.value
@@ -1390,6 +1520,10 @@ document.addEventListener('input', (e) => {
 })
 document.addEventListener('change', (e) => {
   const { id, value } = e.target
+  if (id === 'drawKind' || id === 'drawSort') {
+    state[id] = value
+    return paintDraws()
+  }
   if (id === 'brand' || id === 'source') {
     state[id === 'brand' ? id : 'platform'] = value
     state.limit = 60
@@ -1474,10 +1608,10 @@ function render() {
     '<span>Вся халява</span></button>' +
     find +
     '<nav>' +
-    nav.slice(0, 4).map(item).join('') +
+    [0, 6, 1, 2, 3].map(k => item(nav[k], k)).join('') +
     '<hr>' +
     nav
-      .slice(4)
+      .slice(4, 6)
       .map((n, k) => item(n, k + 4))
       .join('') +
     '</nav><div class="spacer"></div>' +
@@ -1503,14 +1637,14 @@ function render() {
         '<span class="desk">Добавить источник</span></button>'
       : '') +
     '</header>' +
-    [home, sources, sitesPage, delivery, users, system][state.page]() +
+    [home, sources, sitesPage, delivery, users, system, drawsPage][state.page]() +
     '<div class="foot"><span>Обновлено в ' +
     clock(D.now) +
     ' МСК</span>' +
     '</div></div></main>' +
     '<div class="bottom mob">' +
-    nav.slice(0, 4).map(item).join('') +
-    button('more', i('Ellipsis') + '<span>Ещё</span>', 'nav ' + (state.page > 3 ? 'chosen' : '')) +
+    [0, 6, 1, 3].map(k => item(nav[k], k)).join('') +
+    button('more', i('Ellipsis') + '<span>Ещё</span>', 'nav ' + ([2, 4, 5].includes(state.page) ? 'chosen' : '')) +
     '</div>'
 }
 function plot() {

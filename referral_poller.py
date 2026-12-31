@@ -175,6 +175,8 @@ class ReferralPoller:
         self.timeout = aiohttp.ClientTimeout(total=max(5, int(os.getenv("REFERRAL_HTTP_TIMEOUT", "12"))))
         self.sitemap_url = os.getenv("UPGRADER_SITEMAP_URL", "https://raffles.upgrader.vip/sitemap.xml")
         self.deadlines = None
+        from panel_draws import LiveDraws
+        self.live_draws = LiveDraws()
         self.sitemap_interval = max(300, int(os.getenv("REFERRAL_SITEMAP_INTERVAL", "300")))
         self._last_sitemap_refresh = float("-inf")
         self._publish_lock = asyncio.Lock()
@@ -708,6 +710,7 @@ class ReferralPoller:
                     log.warning('Deadline check failed site=%s reason=%s', target.site, self.error_label(exc))
 
     async def _poll_upgrader(self):
+        self.live_draws.begin('upgrader')
         started = time.monotonic()
         report = self.report['upgrader']
         report.update(started_at=int(time.time()), running=True, checked=0, total=0, requests=0,
@@ -733,6 +736,7 @@ class ReferralPoller:
                 else:
                     result = await self._poll_target(session, row)
                 target, items, _, error = result
+                self.live_draws.observe(result)
                 if error is None:
                     for slug, item in items:
                         key = self._item_code(item)
@@ -751,6 +755,7 @@ class ReferralPoller:
                 if target.kind == 'profile':
                     report['profiles_checked'] += 1
                     report['profiles_ok'] += int(error is None)
+        self.live_draws.finish('upgrader')
         report.update(running=False, finished_at=int(time.time()), seconds=round(time.monotonic()-started, 1))
         report['last'] = {k: v for k, v in report.items() if k != 'last'}
         log.info('Upgrader profiles=%s/%s checked=%s requests=%s reused=%s HTTP429=%s remaining=%s failed=%s elapsed=%ss',
@@ -764,12 +769,14 @@ class ReferralPoller:
         if site == 'upgrader':
             return await self._poll_upgrader()
         poll_started = time.monotonic()
+        self.live_draws.begin('caser')
         rows = await asyncio.to_thread(self._targets, 'caser')
         self.report.update(started_at=int(time.time()), total=len(rows), checked=0, running=True,
                            caser_profiles=sum(row[2]=='profile' for row in rows),
                            caser_wheels=sum(row[2]=='wheel' for row in rows),
                            retired_present=sum(row[5] in RETIRED_CASER for row in rows))
         if not rows:
+            self.live_draws.finish('caser')
             self.report.update(running=False, active={}, errors={}, seconds=0, finished_at=int(time.time()))
             return 0
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
@@ -791,6 +798,9 @@ class ReferralPoller:
             with closing(self._connect()) as db:
                 paused = {r[0] for r in db.execute("SELECT id FROM referral_targets WHERE enabled=0")}
             results = [(row, result) for row, result in results if row[0] not in paused]
+            for _, result in results:
+                self.live_draws.observe(result)
+            self.live_draws.finish('caser')
             await self._deadlines(session, sorted(results, key=lambda pair: pair[0][2] != 'raffle'), set())
         events = await asyncio.to_thread(self._process_results, results)
         processed_at = time.monotonic()
@@ -827,6 +837,7 @@ class ReferralPoller:
                 raise
             except Exception as exc:
                 report.update(running=False, cycle_error=self.error_label(exc))
+                self.live_draws.meta[site].update(running=False, failed=1)
                 log.exception("referral poll cycle failed on %s", site)
             elapsed = time.monotonic() - started
             if controls:

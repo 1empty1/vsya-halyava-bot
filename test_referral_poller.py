@@ -272,6 +272,7 @@ class ReferralPollerTests(unittest.TestCase):
             self.assertEqual(asyncio.run(poller.poll_once()), 0)
         self.assertEqual(poller.report['checked'], 2)
         self.assertEqual(poller.report['active']['csr']['code'], 'USP8KC')
+        self.assertEqual(list(poller.live_draws.rows['caser']), ['https://raffles.caser.new/csr'])
         with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(conn.execute("SELECT sum(amount) FROM scanner_daily WHERE kind='raffle' AND source='caser'").fetchone()[0], 1)
 

@@ -52,7 +52,9 @@ def fixture(path):
     initialize(db)
     scanner_stats.start(db)
     db.commit()
-    ReferralPoller(scanner.path, None, None).initialize()
+    poller = ReferralPoller(scanner.path, None, None)
+    poller.initialize()
+    app['panel_draws'] = poller.live_draws
     store.remember_user(dict(id=101, username='owner'))
     store.remember_user(dict(id=222, username='user', first_name='<b>test</b>'))
     store.toggle(222, 'upgrader')
@@ -95,6 +97,10 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
                             (signed().replace('101','102'), 401), (signed(), 200)]:
             r = await self.client.get('/panel/api', headers={'X-Telegram-Init-Data': value})
             self.assertEqual(r.status, code)
+            draws = await self.client.get('/panel/draws', headers={'X-Telegram-Init-Data': value})
+            self.assertEqual(draws.status, code)
+        self.assertEqual((await draws.json())['rows'], [])
+        self.assertIn('no-store', draws.headers['Cache-Control'])
         self.assertNotIn('local-test', await r.text())
         self.assertEqual((await self.client.post('/panel/api', json={})).status, 401)
 

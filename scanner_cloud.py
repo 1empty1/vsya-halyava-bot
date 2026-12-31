@@ -1261,6 +1261,8 @@ async def start_scanners(msg_queue, runtime=None):
     referral_poller = ReferralPoller(DB_PATH, tg_client, TG_FORWARD_GROUP, msg_queue)
     twitch_bot.referral_poller = referral_poller
     referral_poller.initialize()
+    if runtime is not None:
+        runtime['panel_draws'] = referral_poller.live_draws
 
     def register_referral_urls(value):
         for target in extract_targets(value or ''):
